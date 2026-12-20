@@ -172,7 +172,7 @@ fn nav_button(
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tooltip));
     if ui.is_rect_visible(rect) {
         let fill = if palette.dark {
-            egui::Color32::from_black_alpha(90)
+            egui::Color32::from_black_alpha(178)
         } else {
             egui::Color32::from_black_alpha(20)
         };
@@ -194,47 +194,72 @@ fn nav_button(
     }
 }
 
+/// Full-width Spotify-style pure black top bar above the sidebar and main view,
+/// holding navigation arrows on the left, the circular Home button + Search bar
+/// in the center, and account/utility icons + integrated window controls on the right.
+pub fn show_global(app: &mut App, ui: &mut egui::Ui) {
+    let palette = app.palette;
+    let height = theme::top_bar_height() + theme::titlebar_inset(ui.ctx());
+    egui::Panel::top("global-topbar")
+        .exact_size(height)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(egui::Frame::new().fill(palette.canvas()))
+        .show(ui, |ui| {
+            show(app, ui);
+        });
+}
+
+fn home_circle_button(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, tooltip)
+    });
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered() || response.has_focus();
+        let fill = if hovered {
+            palette.surface_hover
+        } else if palette.dark {
+            egui::Color32::from_rgb(0x1f, 0x1f, 0x1f)
+        } else {
+            palette.surface
+        };
+        ui.painter().circle_filled(rect.center(), 19.0, fill);
+        let color = if active || hovered {
+            palette.text
+        } else {
+            palette.secondary
+        };
+        theme::paint_icon(ui, Icon::House, rect, 20.0, color);
+    }
+    theme::focus_ring(ui, &response);
+    response.on_hover_text(tooltip)
+}
+
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
     let width = ui.available_width();
-    let mut window_controls = super::window_controls_reservation(
-        ui.ctx(),
-        app.show_queue_panel || app.show_friends_panel,
-        app.show_lyrics_panel,
-        width,
-    );
-    if !app.settings.sidebar_visible {
-        window_controls.topbar_top = window_controls
-            .topbar_top
-            .max(super::linux_left_controls_inset(ui.ctx()));
-    }
-    // Where the titlebar used to be: the bar grows upwards into that space and
-    // its empty parts drag the window.
+    let window_controls = super::window_controls_reservation(ui.ctx(), false, false, width);
     let inset = theme::titlebar_inset(ui.ctx());
     let content_height = theme::top_bar_height() + inset;
     if fastframe_titlebar::enabled() {
         fastframe_titlebar::drag(
             ui,
-            egui::Rect::from_min_size(
-                ui.cursor().min,
-                vec2(width, content_height + window_controls.topbar_top),
-            ),
+            egui::Rect::from_min_size(ui.cursor().min, vec2(width, content_height)),
         );
     }
-    // Balance the visible Windows header, including the gap below the
-    // control row.
-    let top_padding = if cfg!(windows) && fastframe_titlebar::enabled() {
-        4.0
-    } else {
-        0.0
-    };
-    ui.add_space(window_controls.topbar_top + top_padding);
     ui.allocate_ui_with_layout(
-        vec2(width, content_height - top_padding),
+        vec2(width, content_height),
         Layout::left_to_right(Align::Center),
         |ui| {
-            ui.add_space(super::widgets::PAGE_PADDING);
+            let bar_rect = ui.max_rect();
+            ui.add_space(16.0);
             ui.spacing_mut().item_spacing.x = ITEM_SPACING;
             if !app.settings.sidebar_visible {
                 if nav_button(
@@ -252,11 +277,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     app.actions.push(Action::ToggleSidebar);
                 }
                 ui.add_space(2.0);
-            }
-            if !app.settings.sidebar_visible
-                && nav_button(ui, &palette, Icon::House, true, &gettext(locale, "Home")).clicked()
-            {
-                app.actions.push(Action::Open(Page::Home));
             }
             if nav_button(
                 ui,
@@ -280,7 +300,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             {
                 app.actions.push(Action::Forward);
             }
-            ui.add_space(8.0);
+            let left_end = ui.cursor().min.x + 8.0;
 
             // The badges sit at the right end but grow with their text, so
             // measure them here, before the search field takes its share.
@@ -344,7 +364,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     0.0
                 };
 
-            let search_room = (ui.available_width() - window_controls.topbar_width).max(0.0);
+            let search_room = (ui.available_width() - window_controls.topbar_width - 46.0).max(0.0);
             // What sits before the field: the page padding, the navigation
             // buttons, and any window buttons. The panels beside the page
             // keep room for it (`least_width`).
@@ -352,6 +372,26 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ui.ctx().data_mut(|data| data.insert_temp(lead_id(), lead));
             let fit = topbar_fit(search_room, controls, badges(true), badges(false));
             let search_width = fit.search;
+            let right_reserved =
+                controls + badges(fit.labels) + window_controls.topbar_width + 12.0;
+            let cluster_width = 38.0 + ITEM_SPACING + search_width;
+            let ideal_left = bar_rect.center().x - cluster_width / 2.0;
+            let max_left = (bar_rect.right() - right_reserved - cluster_width).max(left_end);
+            let cluster_left = ideal_left.clamp(left_end, max_left);
+            let pre_space = (cluster_left - ui.cursor().min.x).max(0.0);
+            if pre_space > 0.0 {
+                ui.add_space(pre_space);
+            }
+            if home_circle_button(
+                ui,
+                &palette,
+                matches!(app.page(), Page::Home),
+                &gettext(locale, "Home"),
+            )
+            .clicked()
+            {
+                app.actions.push(Action::Open(Page::Home));
+            }
             let id = egui::Id::unique("global-search");
             let before = app.search.query.clone();
             if app.search.focus_requested {

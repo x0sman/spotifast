@@ -165,19 +165,19 @@ pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.add_space(cover_size * 0.08);
             theme::text(ui, hero.kind.as_ref(), theme::medium(12.5), palette.text);
-            let mut size = if cover_size > 200.0 { 56.0 } else { 40.0 };
+            let mut size = if cover_size > 200.0 { 68.0 } else { 44.0 };
             loop {
                 let galley = ui.painter().layout_no_wrap(
                     hero.title.to_string(),
-                    theme::bold(size),
+                    theme::display_title(size),
                     palette.text,
                 );
-                if galley.size().x <= width || size <= 22.0 {
+                if galley.size().x <= width || size <= 24.0 {
                     break;
                 }
                 size -= 6.0;
             }
-            theme::text(ui, hero.title, theme::bold(size), palette.text);
+            theme::text(ui, hero.title, theme::display_title(size), palette.text);
             if let Some(description) = &hero.description
                 && !description.is_empty()
             {
@@ -406,7 +406,7 @@ pub fn actions_row(
                 }
             }
             let shuffle = app.playing_context_shuffle();
-            if theme::icon_button(
+            let shuffle_resp = theme::icon_button(
                 ui,
                 Icon::Shuffle,
                 26.0,
@@ -427,9 +427,15 @@ pub fn actions_row(
                 } else {
                     gettext(locale, "Shuffle")
                 },
-            )
-            .clicked()
-            {
+            );
+            if shuffle {
+                theme::active_dot(
+                    ui,
+                    pos2(shuffle_resp.rect.center().x, shuffle_resp.rect.bottom() - 2.0),
+                    palette.accent,
+                );
+            }
+            if shuffle_resp.clicked() {
                 app.actions.push(Action::SetShuffle(!shuffle));
             }
         }
@@ -1040,7 +1046,7 @@ impl fastframe_ui::TableStyle for SongTableStyle {
             return;
         };
         row.painter()
-            .rect_filled(row.row_rect, egui::CornerRadius::same(6), fill);
+            .rect_filled(row.row_rect, egui::CornerRadius::same(4), fill);
     }
 
     fn paint_header(&self, header: &fastframe_ui::TableHeaderConfiguration<'_>) {

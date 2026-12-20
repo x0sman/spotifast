@@ -1952,11 +1952,13 @@ pub(crate) fn paint_row_fill(
     }
 }
 
-/// A hovered song row's fill.
+/// A hovered song row's fill: Spotify's subtle translucent white highlight.
 pub(crate) fn row_hover_fill(palette: &Palette) -> Color32 {
-    palette
-        .surface_hover
-        .gamma_multiply(if palette.dark { 0.7 } else { 1.0 })
+    if palette.dark {
+        Color32::from_white_alpha(26)
+    } else {
+        palette.surface_hover
+    }
 }
 
 /// Starts dragging the row's song, or the picked songs when the row is
@@ -2764,9 +2766,14 @@ pub fn drag_ghost(ctx: &egui::Context, palette: &Palette, locale: Locale) {
 }
 
 pub(crate) fn explicit_badge(line: &mut Line<'_>, palette: &Palette) {
-    let rect = line.square(15.0);
+    let rect = line.square(16.0);
     let painter = line.ui().painter();
-    painter.rect_filled(rect, CornerRadius::same(2), palette.secondary);
+    let badge_fill = if palette.dark {
+        Color32::from_white_alpha(153)
+    } else {
+        palette.secondary
+    };
+    painter.rect_filled(rect, CornerRadius::same(2), badge_fill);
     painter.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -2956,8 +2963,17 @@ pub fn card(
 
         if playable && hovered {
             let button_rect = Rect::from_center_size(
-                pos2(image_rect.right() - 26.0, image_rect.bottom() - 26.0),
-                Vec2::splat(44.0),
+                pos2(image_rect.right() - 28.0, image_rect.bottom() - 28.0),
+                Vec2::splat(48.0),
+            );
+            ui.painter().add(
+                egui::epaint::Shadow {
+                    offset: [0, 8],
+                    blur: 16,
+                    spread: 0,
+                    color: Color32::from_black_alpha(110),
+                }
+                .as_shape(button_rect, CornerRadius::same(127)),
             );
             let mut child = ui.new_child(
                 UiBuilder::new()
@@ -2971,7 +2987,7 @@ pub fn card(
                 } else {
                     Icon::PlayFilled
                 },
-                44.0,
+                48.0,
                 palette.accent,
                 palette.accent_hover,
                 palette.on_accent,
@@ -3540,11 +3556,14 @@ pub fn search_field(
     hint: &str,
     width: f32,
 ) -> egui::Response {
-    let height = 34.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let height = 36.0;
+    let (rect, hover_resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let has_focus = ui.memory(|memory| memory.has_focus(id));
-    let fill = if has_focus {
+    let hovered = hover_resp.hovered() || ui.rect_contains_pointer(rect);
+    let fill = if has_focus || hovered {
         palette.surface_hover
+    } else if palette.dark {
+        Color32::from_rgb(0x1f, 0x1f, 0x1f)
     } else {
         palette.surface
     };
@@ -3553,7 +3572,14 @@ pub fn search_field(
         ui.painter().rect_stroke(
             rect,
             height / 2.0,
-            Stroke::new(1.5, palette.text.gamma_multiply(0.6)),
+            Stroke::new(2.0, palette.text),
+            egui::StrokeKind::Inside,
+        );
+    } else if hovered {
+        ui.painter().rect_stroke(
+            rect,
+            height / 2.0,
+            Stroke::new(1.0, palette.dim),
             egui::StrokeKind::Inside,
         );
     }

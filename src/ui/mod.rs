@@ -96,6 +96,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if app.lyrics_fullscreen.is_some() {
         lyrics::fullscreen(app, ui);
     } else {
+        topbar::show_global(app, ui);
         if app.settings.sidebar_visible {
             sidebar::show(app, ui);
         }
@@ -317,99 +318,129 @@ fn page_tint(app: &mut App) -> Option<Color32> {
 fn central(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let tint = page_tint(app);
+    let left_margin = if app.settings.sidebar_visible { 8 } else { 8 };
+    let right_margin = if app.show_queue_panel || app.show_lyrics_panel || app.show_friends_panel {
+        8
+    } else {
+        8
+    };
     egui::CentralPanel::default()
-        .frame(Frame::new().fill(palette.window))
+        .frame(
+            Frame::new()
+                .fill(palette.canvas())
+                .inner_margin(Margin {
+                    left: left_margin,
+                    right: right_margin,
+                    top: 0,
+                    bottom: 0,
+                }),
+        )
         .show(ui, |ui| {
-            let rect = ui.max_rect();
-            let page = app.page().clone();
-            let overview = matches!(
-                page,
-                Page::Home | Page::Search | Page::Settings | Page::Queue
-            );
-            // The wash belongs to the page's hero, so it scrolls away with
-            // it. The page's offset is known once it has been laid out, so
-            // the previous frame's serves.
-            let scrolled_id = Id::unique(("page-scrolled", page.encode()));
-            let scrolled = ui
-                .ctx()
-                .data(|data| data.get_temp::<f32>(scrolled_id))
-                .unwrap_or(0.0);
-            let countdown = matches!(&page, Page::Album(id)
-                if app.album_pages.get(id).is_some_and(|page| page.prerelease.is_some()));
-            // Countdown pages own their hero gradient. The generic artwork wash
-            // otherwise leaves an unrelated color band behind the search bar.
-            if !countdown && let Some((top, bottom)) = header_wash(&palette, overview, tint) {
-                widgets::paint_vertical_gradient(ui, header_rect(rect, scrolled), top, bottom);
-            }
-            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            // egui fades a scrolled page's edge into the panel's plain
-            // colour, which shows as a pale band over a cover's tint; the
-            // page casts a shadow under the header instead.
-            ui.spacing_mut().scroll.fade.strength = 0.0;
-            topbar::show(app, ui);
-            // One banner at a time: a song that will not play matters more
-            // than a slow app, which waits its turn.
-            if app.dialog.is_none() && page != Page::Settings {
-                if app.soloist_waiting() {
-                    soloist::banner(app, ui);
-                } else if app.audio_key_banner {
-                    audio_key_banner(app, ui);
-                } else if app.slow_banner {
-                    slow_banner(app, ui);
-                }
-            }
-            let page_key = page.encode();
-            let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
-            if let Some((_, offset)) = app.restore_scroll.take().filter(|(at, _)| *at == page_key) {
-                area = area.vertical_scroll_offset(offset);
-            }
-            let scroll = crate::autoscroll::show(
-                ui,
-                ("page", &page_key),
-                area,
-                egui::Vec2b::new(false, true),
-                |ui| {
-                    Frame::new()
-                        .inner_margin(Margin {
-                            left: widgets::PAGE_PADDING as i8,
-                            right: widgets::PAGE_PADDING as i8,
-                            top: 4,
-                            bottom: 48,
-                        })
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            match page {
-                                Page::Home => home::show(app, ui),
-                                Page::TopSongs => collection::top_songs(app, ui),
-                                Page::NewReleases => new_releases::page(app, ui),
-                                Page::Search => search::show(app, ui),
-                                Page::LikedSongs => collection::liked(app, ui),
-                                Page::Albums | Page::Artists | Page::Podcasts | Page::Episodes => {
-                                    library::show(app, ui, page)
-                                }
-                                Page::Playlist(id) => collection::playlist(app, ui, &id),
-                                Page::Album(id) => collection::album(app, ui, &id),
-                                Page::Artist(id) => artist::show(app, ui, &id),
-                                Page::Show(id) => show::show(app, ui, &id),
-                                Page::Radio(seed) => radio::radio(app, ui, &seed),
-                                Page::Queue => queue::page(app, ui),
-                                Page::Settings => settings::show(app, ui),
-                            }
-                        });
-                    if app.dialog.is_none() && !app.show_devices {
-                        keys::scroll_page(ui);
+            Frame::new()
+                .fill(palette.window)
+                .corner_radius(CornerRadius::same(theme::RADIUS))
+                .show(ui, |ui| {
+                    let rect = ui.max_rect();
+                    let page = app.page().clone();
+                    let overview = matches!(
+                        page,
+                        Page::Home | Page::Search | Page::Settings | Page::Queue
+                    );
+                    // The wash belongs to the page's hero, so it scrolls away with
+                    // it. The page's offset is known once it has been laid out, so
+                    // the previous frame's serves.
+                    let scrolled_id = Id::unique(("page-scrolled", page.encode()));
+                    let scrolled = ui
+                        .ctx()
+                        .data(|data| data.get_temp::<f32>(scrolled_id))
+                        .unwrap_or(0.0);
+                    let countdown = matches!(&page, Page::Album(id)
+                        if app.album_pages.get(id).is_some_and(|page| page.prerelease.is_some()));
+                    // Countdown pages own their hero gradient. The generic artwork wash
+                    // otherwise leaves an unrelated color band behind the search bar.
+                    if !countdown
+                        && let Some((top, bottom)) = header_wash(&palette, overview, tint)
+                    {
+                        widgets::paint_vertical_gradient(
+                            ui,
+                            header_rect(rect, scrolled),
+                            top,
+                            bottom,
+                        );
                     }
-                },
-            );
-            app.page_scroll = Some((page_key, scroll.state.clamped_offset().y));
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(scrolled_id, scroll.state.clamped_offset().y));
-            header_shadow(
-                ui,
-                scroll.inner_rect,
-                scroll.state.clamped_offset().y,
-                palette.dark,
-            );
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    // egui fades a scrolled page's edge into the panel's plain
+                    // colour, which shows as a pale band over a cover's tint; the
+                    // page casts a shadow under the header instead.
+                    ui.spacing_mut().scroll.fade.strength = 0.0;
+                    // One banner at a time: a song that will not play matters more
+                    // than a slow app, which waits its turn.
+                    if app.dialog.is_none() && page != Page::Settings {
+                        if app.soloist_waiting() {
+                            soloist::banner(app, ui);
+                        } else if app.audio_key_banner {
+                            audio_key_banner(app, ui);
+                        } else if app.slow_banner {
+                            slow_banner(app, ui);
+                        }
+                    }
+                    let page_key = page.encode();
+                    let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                    if let Some((_, offset)) =
+                        app.restore_scroll.take().filter(|(at, _)| *at == page_key)
+                    {
+                        area = area.vertical_scroll_offset(offset);
+                    }
+                    let scroll = crate::autoscroll::show(
+                        ui,
+                        ("page", &page_key),
+                        area,
+                        egui::Vec2b::new(false, true),
+                        |ui| {
+                            Frame::new()
+                                .inner_margin(Margin {
+                                    left: widgets::PAGE_PADDING as i8,
+                                    right: widgets::PAGE_PADDING as i8,
+                                    top: 4,
+                                    bottom: 48,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    match page {
+                                        Page::Home => home::show(app, ui),
+                                        Page::TopSongs => collection::top_songs(app, ui),
+                                        Page::NewReleases => new_releases::page(app, ui),
+                                        Page::Search => search::show(app, ui),
+                                        Page::LikedSongs => collection::liked(app, ui),
+                                        Page::Albums
+                                        | Page::Artists
+                                        | Page::Podcasts
+                                        | Page::Episodes => library::show(app, ui, page),
+                                        Page::Playlist(id) => collection::playlist(app, ui, &id),
+                                        Page::Album(id) => collection::album(app, ui, &id),
+                                        Page::Artist(id) => artist::show(app, ui, &id),
+                                        Page::Show(id) => show::show(app, ui, &id),
+                                        Page::Radio(seed) => radio::radio(app, ui, &seed),
+                                        Page::Queue => queue::page(app, ui),
+                                        Page::Settings => settings::show(app, ui),
+                                    }
+                                });
+                            if app.dialog.is_none() && !app.show_devices {
+                                keys::scroll_page(ui);
+                            }
+                        },
+                    );
+                    app.page_scroll = Some((page_key, scroll.state.clamped_offset().y));
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(scrolled_id, scroll.state.clamped_offset().y)
+                    });
+                    header_shadow(
+                        ui,
+                        scroll.inner_rect,
+                        scroll.state.clamped_offset().y,
+                        palette.dark,
+                    );
+                });
         });
 }
 

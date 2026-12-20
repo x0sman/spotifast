@@ -42,23 +42,37 @@ impl Palette {
     pub fn dark() -> Self {
         Self {
             dark: true,
-            window: Color32::from_rgb(0x0f, 0x11, 0x14),
-            panel: Color32::from_rgb(0x15, 0x18, 0x1c),
-            surface: Color32::from_rgb(0x1d, 0x21, 0x27),
-            surface_hover: Color32::from_rgb(0x26, 0x2b, 0x33),
-            surface_active: Color32::from_rgb(0x2f, 0x35, 0x3f),
-            outline: Color32::from_rgb(0x2a, 0x30, 0x38),
-            text: Color32::from_rgb(0xf2, 0xf4, 0xf6),
-            secondary: Color32::from_rgb(0xa9, 0xb1, 0xbc),
-            dim: Color32::from_rgb(0x6e, 0x77, 0x84),
+            window: Color32::from_rgb(0x12, 0x12, 0x12),
+            panel: Color32::from_rgb(0x12, 0x12, 0x12),
+            surface: Color32::from_rgb(0x24, 0x24, 0x24),
+            surface_hover: Color32::from_rgb(0x2a, 0x2a, 0x2a),
+            surface_active: Color32::from_rgb(0x33, 0x33, 0x33),
+            outline: Color32::from_rgb(0x29, 0x29, 0x29),
+            text: Color32::from_rgb(0xff, 0xff, 0xff),
+            secondary: Color32::from_rgb(0xb3, 0xb3, 0xb3),
+            dim: Color32::from_rgb(0x72, 0x72, 0x72),
             accent: Color32::from_rgb(0x1e, 0xd7, 0x60),
-            accent_hover: Color32::from_rgb(0x3c, 0xe8, 0x7a),
-            on_accent: Color32::from_rgb(0x0a, 0x14, 0x0e),
-            danger: Color32::from_rgb(0xf5, 0x71, 0x7f),
-            warning: Color32::from_rgb(0xf2, 0xb8, 0x5c),
-            overlay: Color32::from_rgb(0x22, 0x27, 0x2e),
-            shadow: Color32::from_black_alpha(140),
+            accent_hover: Color32::from_rgb(0x3b, 0xe4, 0x77),
+            on_accent: Color32::from_rgb(0x00, 0x00, 0x00),
+            danger: Color32::from_rgb(0xf1, 0x5e, 0x6c),
+            warning: Color32::from_rgb(0xff, 0xa4, 0x2b),
+            overlay: Color32::from_rgb(0x28, 0x28, 0x28),
+            shadow: Color32::from_black_alpha(153),
             tint: Color32::TRANSPARENT,
+        }
+    }
+
+    /// The outer window canvas behind the rounded sidebar, main view, and player bar:
+    /// pure black in Spotify's dark theme.
+    pub fn canvas(&self) -> Color32 {
+        if self.dark {
+            if self.window == Color32::from_rgb(0x12, 0x12, 0x12) {
+                Color32::BLACK
+            } else {
+                self.window.lerp_to_gamma(Color32::BLACK, 0.55)
+            }
+        } else {
+            self.surface
         }
     }
 
@@ -256,17 +270,18 @@ fn status_detail(status: Option<fastframe_theme::Status>, locale: Locale) -> Cow
 
 pub const RADIUS: u8 = 8;
 pub const RADIUS_SMALL: u8 = 4;
+pub const PANEL_GAP: f32 = 8.0;
 pub const ROW_HEIGHT: f32 = 56.0;
 pub const COMPACT_ROW_HEIGHT: f32 = 48.0;
 /// The compact track list: one line, no cover.
 pub const THIN_ROW_HEIGHT: f32 = 36.0;
-pub const PLAYER_BAR_HEIGHT: f32 = 88.0;
+pub const PLAYER_BAR_HEIGHT: f32 = 80.0;
 /// The narrowest either right-hand panel goes. The queue and the lyrics
 /// take the same edge and swap places there, so a width that suits one
 /// has to suit the other, or the window would jump on the swap.
 pub const SIDE_PANEL_MIN_WIDTH: f32 = 280.0;
 pub const TOP_BAR_HEIGHT: f32 = 56.0;
-pub const CUSTOM_TOP_BAR_HEIGHT: f32 = 48.0;
+pub const CUSTOM_TOP_BAR_HEIGHT: f32 = 56.0;
 
 /// Keep the custom Windows header close to its 36-point caption controls.
 /// Linux's custom title bar keeps the ordinary height.
@@ -305,6 +320,11 @@ pub fn semibold(size: f32) -> egui::FontId {
 
 pub fn bold(size: f32) -> egui::FontId {
     fastframe_fonts::Weight::Bold.font_id(size)
+}
+
+/// Spotify's display title face (`SpotifyMixUITitle-Extrabold`) for hero headers.
+pub fn display_title(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("spotify_title".into()))
 }
 
 /// How the desktop renders text, read once per process.
@@ -450,19 +470,120 @@ fn apply_to_style(style: &mut egui::Style, palette: &Palette) {
     style.url_in_tooltip = false;
 }
 
-/// Inter at its four weights with the monochrome emoji face right behind it
-/// (so every emoji wears the same style, ahead of egui's own pair), then the
-/// installed faces for the scripts Inter lacks, drawn the way the desktop
-/// renders text.
+/// Spotify Mix UI across all weights with Noto Emoji and system script fallbacks.
 fn install_fonts(ctx: &egui::Context) {
     let emoji = egui::FontData::from_static(include_bytes!("../assets/fonts/NotoEmoji.ttf"));
-    // fastframe after eef4014 draws the platform's face by default;
-    // Spotifast keeps Inter.
     let mut fonts = fastframe_fonts::FontSetup::default()
         .primary(fastframe_fonts::Primary::Inter)
         .companion("noto_emoji", std::sync::Arc::new(emoji))
         .definitions();
+
+    let spotify_faces: [(&str, &'static [u8]); 6] = [
+        (
+            "spotify_mix_regular",
+            include_bytes!("../assets/fonts/SpotifyMixUI-Regular.ttf"),
+        ),
+        (
+            "spotify_mix_medium",
+            include_bytes!("../assets/fonts/SpotifyMixUI-Medium.ttf"),
+        ),
+        (
+            "spotify_mix_semibold",
+            include_bytes!("../assets/fonts/SpotifyMixUI-SemiBold.ttf"),
+        ),
+        (
+            "spotify_mix_bold",
+            include_bytes!("../assets/fonts/SpotifyMixUI-Bold.ttf"),
+        ),
+        (
+            "spotify_mix_title",
+            include_bytes!("../assets/fonts/SpotifyMixUITitle-Extrabold.ttf"),
+        ),
+        (
+            "spotify_mix_mono",
+            include_bytes!("../assets/fonts/SpotifyMixMono-Regular.ttf"),
+        ),
+    ];
+    for (name, bytes) in spotify_faces {
+        fonts.font_data.insert(
+            name.to_owned(),
+            std::sync::Arc::new(egui::FontData::from_static(bytes)),
+        );
+    }
+
+    let replace_primary = |families: &mut std::collections::BTreeMap<egui::FontFamily, Vec<String>>,
+                           family: egui::FontFamily,
+                           face: &str| {
+        let list = families.entry(family).or_default();
+        if list.first().is_some_and(|existing| existing == face) {
+            return;
+        }
+        list.retain(|existing| existing != face);
+        if list.is_empty() {
+            list.push(face.to_owned());
+        } else {
+            list[0] = face.to_owned();
+        }
+    };
+
+    replace_primary(
+        &mut fonts.families,
+        egui::FontFamily::Proportional,
+        "spotify_mix_regular",
+    );
+    replace_primary(
+        &mut fonts.families,
+        fastframe_fonts::Weight::Regular.font_id(1.0).family,
+        "spotify_mix_regular",
+    );
+    replace_primary(
+        &mut fonts.families,
+        fastframe_fonts::Weight::Medium.font_id(1.0).family,
+        "spotify_mix_medium",
+    );
+    replace_primary(
+        &mut fonts.families,
+        fastframe_fonts::Weight::SemiBold.font_id(1.0).family,
+        "spotify_mix_semibold",
+    );
+    replace_primary(
+        &mut fonts.families,
+        fastframe_fonts::Weight::Bold.font_id(1.0).family,
+        "spotify_mix_bold",
+    );
+    replace_primary(
+        &mut fonts.families,
+        egui::FontFamily::Monospace,
+        "spotify_mix_mono",
+    );
+
+    let mut title_chain = fonts
+        .families
+        .get(&fastframe_fonts::Weight::Bold.font_id(1.0).family)
+        .cloned()
+        .unwrap_or_default();
+    title_chain.retain(|existing| existing != "spotify_mix_title");
+    title_chain.insert(0, "spotify_mix_title".to_owned());
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("spotify_title".into()), title_chain);
+
     text_rendering().apply_to(&mut fonts);
+    // Force skrifa's light autohinter on our bytecode-stripped SpotifyMixUI faces
+    // so horizontal stems stay crisp while curves stay smoothly anti-aliased.
+    for (name, data) in fonts.font_data.iter_mut() {
+        if name.starts_with("spotify_mix_") {
+            let tweak = &mut std::sync::Arc::make_mut(data).tweak;
+            tweak.hinting = Some(true);
+            tweak.hinting_target =
+                egui::epaint::text::HintingTarget::Smooth(egui::epaint::text::SmoothHinting {
+                    light: true,
+                    symmetric_rendering: true,
+                    preserve_linear_metrics: true,
+                });
+            tweak.subpixel_binning = Some(true);
+        }
+    }
     ctx.set_fonts(fonts);
 }
 
@@ -752,7 +873,7 @@ impl fastframe_ui::ButtonStyle for Unpainted {
 /// Spotifast's sizes. Use this everywhere instead of per-call adjustments.
 pub fn play_glyph_offset(icon: Icon, icon_size: f32) -> Vec2 {
     if matches!(icon, Icon::PlayFilled | Icon::Play) {
-        Vec2::new(icon_size * (0.03 - 1.0 / 24.0), 0.0)
+        Vec2::new(icon_size * 0.04, 0.0)
     } else {
         Vec2::ZERO
     }
@@ -855,11 +976,24 @@ fn paint_circle_button(
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tooltip));
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
-        let grow = if hovered { 1.05 } else { 1.0 };
+        let pressed = response.is_pointer_button_down_on();
+        let grow = if pressed {
+            0.96
+        } else if hovered {
+            1.04
+        } else {
+            1.0
+        };
         let radius = diameter / 2.0 * grow;
         let fill = if hovered { fill_hover } else { fill };
         ui.painter().circle_filled(rect.center(), radius, fill);
-        let icon_size = diameter * 0.46;
+        let icon_size = if diameter >= 50.0 {
+            23.0
+        } else if diameter >= 40.0 {
+            21.0
+        } else {
+            diameter * 0.50
+        };
         let offset = play_glyph_offset(icon, icon_size);
         let icon_rect =
             egui::Rect::from_center_size(rect.center() + offset, Vec2::splat(icon_size));
@@ -1182,7 +1316,12 @@ pub fn link(
 }
 
 pub fn section_title(ui: &mut egui::Ui, palette: &Palette, label: &str) -> Response {
-    text(ui, label, bold(17.0), palette.text)
+    text(ui, label, bold(20.0), palette.text)
+}
+
+/// Spotify's 4px active indicator dot drawn underneath active Shuffle / Repeat icons.
+pub fn active_dot(ui: &egui::Ui, center: egui::Pos2, color: Color32) {
+    ui.painter().circle_filled(center, 2.0, color);
 }
 
 pub fn subtle(ui: &mut egui::Ui, palette: &Palette, label: &str) -> Response {
@@ -1591,9 +1730,14 @@ pub(crate) mod tests {
             .textures_delta
             .clear();
         let fonts = ctx.fonts(|fonts| fonts.definitions().clone());
-        for weight in fastframe_fonts::Weight::ALL {
+        for (weight, expected) in [
+            (fastframe_fonts::Weight::Regular, "spotify_mix_regular"),
+            (fastframe_fonts::Weight::Medium, "spotify_mix_medium"),
+            (fastframe_fonts::Weight::SemiBold, "spotify_mix_semibold"),
+            (fastframe_fonts::Weight::Bold, "spotify_mix_bold"),
+        ] {
             let family = &fonts.families[&weight.family()];
-            assert_eq!(family[..2], [weight.name(), "noto_emoji"], "{weight:?}");
+            assert_eq!(family[..2], [expected, "noto_emoji"], "{weight:?}");
         }
         assert_eq!(
             fonts.families[&egui::FontFamily::Monospace][1],

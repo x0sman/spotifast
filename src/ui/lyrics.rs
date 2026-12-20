@@ -138,10 +138,20 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
         .show_separator_line(false)
         .frame(
             Frame::new()
-                .fill(palette.panel)
-                .inner_margin(Margin::symmetric(12, 12)),
+                .fill(palette.canvas())
+                .inner_margin(Margin {
+                    left: 0,
+                    right: 8,
+                    top: 0,
+                    bottom: 0,
+                }),
         );
     let response = panel.show(ui, |ui| {
+        Frame::new()
+            .fill(palette.panel)
+            .corner_radius(egui::CornerRadius::same(theme::RADIUS))
+            .inner_margin(Margin::symmetric(12, 12))
+            .show(ui, |ui| {
         let window_controls = super::window_controls_reservation(
             ui.ctx(),
             app.show_queue_panel,
@@ -200,6 +210,7 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
         });
         ui.add_space(8.0);
         contents(app, ui);
+        });
     });
     let current_width = response.response.rect.width();
     if (app.settings.lyrics_width - current_width).abs() > 1.0

@@ -530,11 +530,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let expanded_art = has_expanded_art(app);
     let floating_art = app.settings.sidebar_grid && expanded_art;
-    // The traffic lights float over the top-left of the sidebar now, so the
-    // first nav row has to start below them.
-    let top = 12
-        + theme::titlebar_inset(ui.ctx()) as i8
-        + super::linux_left_controls_inset(ui.ctx()) as i8;
     let beside = if app.show_queue_panel || app.show_lyrics_panel || app.show_friends_panel {
         theme::SIDE_PANEL_MIN_WIDTH
     } else {
@@ -552,24 +547,35 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .default_size(app.settings.sidebar_width)
         .size_range(fit.range.clone())
         .show_separator_line(false)
-        .frame(Frame::new().fill(palette.panel).inner_margin(Margin {
-            left: 12,
-            right: 8,
-            top,
-            bottom: if expanded_art { 0 } else { 8 },
+        .frame(Frame::new().fill(palette.canvas()).inner_margin(Margin {
+            left: 8,
+            right: 0,
+            top: 0,
+            bottom: 0,
         }));
     let response = panel.show(ui, |ui| {
-        let art_rect = expanded_art.then(|| expanded_art_rect(ui));
-        if let Some(rect) = art_rect.filter(|_| !floating_art) {
-            reserve_expanded_art(ui, rect);
-        }
-        contents(app, ui, art_rect.filter(|_| floating_art));
-        if let Some(rect) = art_rect {
-            if floating_art {
-                paint_grid_art_mask(app, ui, rect);
-            }
-            paint_expanded_art(app, ui, rect);
-        }
+        Frame::new()
+            .fill(palette.panel)
+            .corner_radius(CornerRadius::same(theme::RADIUS))
+            .inner_margin(Margin {
+                left: 12,
+                right: 8,
+                top: 12,
+                bottom: if expanded_art { 0 } else { 8 },
+            })
+            .show(ui, |ui| {
+                let art_rect = expanded_art.then(|| expanded_art_rect(ui));
+                if let Some(rect) = art_rect.filter(|_| !floating_art) {
+                    reserve_expanded_art(ui, rect);
+                }
+                contents(app, ui, art_rect.filter(|_| floating_art));
+                if let Some(rect) = art_rect {
+                    if floating_art {
+                        paint_grid_art_mask(app, ui, rect);
+                    }
+                    paint_expanded_art(app, ui, rect);
+                }
+            });
     });
     let width = response.response.rect.width();
     if (width - app.settings.sidebar_width).abs() > 1.0

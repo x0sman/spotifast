@@ -46,7 +46,11 @@ pub(crate) fn end_tint_session(ctx: &egui::Context) {
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
-    let fill = eased_fill(ui.ctx(), palette.panel, app.now_playing_tint());
+    let fill = if palette.dark {
+        palette.canvas()
+    } else {
+        eased_fill(ui.ctx(), palette.panel, app.now_playing_tint())
+    };
     egui::Panel::bottom("player-bar")
         .exact_size(theme::PLAYER_BAR_HEIGHT)
         .resizable(false)
@@ -88,11 +92,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     app.actions.push(Action::CyclePlayerBarVis);
                 }
             }
-            ui.painter().hline(
-                rect.x_range(),
-                rect.top() + 0.5,
-                egui::Stroke::new(1.0, palette.outline),
-            );
+            if !palette.dark {
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.top() + 0.5,
+                    egui::Stroke::new(1.0, palette.outline),
+                );
+            }
             let width = rect.width();
             let side = (width * 0.3).clamp(200.0, 420.0);
             let cy = rect.center().y;
@@ -708,9 +714,9 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
 }
 
 /// The transport's button widths: icon buttons occupy icon size + 12; the
-/// disc is 36.
-const TRANSPORT_WIDTHS: [f32; 5] = [29.0, 30.0, 36.0, 30.0, 29.0];
-const TRANSPORT_GAP: f32 = 10.0;
+/// disc is 32 (Spotify Desktop's exact play button size).
+const TRANSPORT_WIDTHS: [f32; 5] = [28.0, 28.0, 32.0, 28.0, 28.0];
+const TRANSPORT_GAP: f32 = 14.0;
 
 /// The transport's buttons from Shuffle to Repeat, centred in the bar.
 fn transport_width() -> f32 {
@@ -765,13 +771,14 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
     let hidden = ui.opacity() == 0.0;
 
     let shuffle_color = if shuffle { palette.accent } else { dim };
+    let shuffle_rect = slot(widths[0]);
     let id = transport_id(ui, "shuffle");
     let shuffle_button = theme::icon_button_in_cell(
         ui,
         id,
-        slot(widths[0]),
+        shuffle_rect,
         Icon::Shuffle,
-        17.0,
+        16.0,
         shuffle_color,
         if shuffle {
             palette.accent_hover
@@ -781,6 +788,13 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         hidden,
         &gettext(app.locale, "Shuffle"),
     );
+    if shuffle && !hidden {
+        theme::active_dot(
+            ui,
+            pos2(shuffle_rect.center().x, shuffle_rect.center().y + 13.0),
+            palette.accent,
+        );
+    }
     shuffle_button.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::Role::CheckBox,
@@ -799,7 +813,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         id,
         slot(widths[1]),
         Icon::SkipBackFilled,
-        18.0,
+        16.0,
         dim,
         palette.text,
         hidden,
@@ -811,13 +825,18 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
     }
 
     let disc = slot(widths[2]);
+    let disc_icon_color = if palette.dark {
+        Color32::BLACK
+    } else {
+        palette.window
+    };
     if loading || app.any_play_pending() {
         let mut cell = centered(ui, disc);
         theme::circle_spinner(
             &mut cell,
-            36.0,
+            32.0,
             palette.text,
-            palette.window,
+            disc_icon_color,
             &gettext(app.locale, "Loading…"),
         );
     } else {
@@ -833,10 +852,10 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
             id,
             disc,
             icon,
-            36.0,
+            32.0,
             palette.text,
             hover,
-            palette.window,
+            disc_icon_color,
             &if playing {
                 gettext(app.locale, "Pause")
             } else {
@@ -855,7 +874,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         id,
         slot(widths[3]),
         Icon::SkipForwardFilled,
-        18.0,
+        16.0,
         dim,
         palette.text,
         hidden,
@@ -879,13 +898,14 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
             gettext(app.locale, "Repeat off"),
         ),
     };
+    let repeat_rect = slot(widths[4]);
     let id = transport_id(ui, "repeat");
     if theme::icon_button_in_cell(
         ui,
         id,
-        slot(widths[4]),
+        repeat_rect,
         repeat_icon,
-        17.0,
+        16.0,
         repeat_color,
         if repeat == RepeatMode::Off {
             palette.text
@@ -898,6 +918,13 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
     .clicked()
     {
         app.actions.push(Action::CycleRepeat);
+    }
+    if repeat != RepeatMode::Off && !hidden {
+        theme::active_dot(
+            ui,
+            pos2(repeat_rect.center().x, repeat_rect.center().y + 13.0),
+            palette.accent,
+        );
     }
 
     // Progress row, just below the buttons (disc bottom + 6px gap + half of

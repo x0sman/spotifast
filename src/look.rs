@@ -81,16 +81,15 @@ pub fn look(palette: &Palette) -> Look {
             // Descriptions under a setting's title, at 12.5.
             shape.type_scale.subheadline.size = 12.5;
             let metrics = &mut shape.metrics;
-            // Menus: 28-point rows, text 10 in, the icon's 16 and 10 to the
-            // label, 6 around the rows (widgets.rs before fastframe-ui).
-            metrics.menu.row_height = 28.0;
-            metrics.menu.padding = 6.0;
-            metrics.menu.inset = 10.0;
+            // Menus: Spotify's 36-point rows on #282828 surface.
+            metrics.menu.row_height = 34.0;
+            metrics.menu.padding = 4.0;
+            metrics.menu.inset = 12.0;
             metrics.menu.icon = 16.0;
-            metrics.menu.icon_gap = 10.0;
+            metrics.menu.icon_gap = 12.0;
             metrics.menu.separator = 9.0;
-            metrics.popover.radius = fastframe_ui::metrics::Corner::Points(f32::from(RADIUS));
-            metrics.dialog.radius = fastframe_ui::metrics::Corner::Points(f32::from(RADIUS + 2));
+            metrics.popover.radius = fastframe_ui::metrics::Corner::Points(4.0);
+            metrics.dialog.radius = fastframe_ui::metrics::Corner::Points(f32::from(RADIUS));
             // Settings rows sit back to back with their text at the top, as
             // Spotifast's did; the space between them is the caller's.
             metrics.settings.row_height = 0.0;
@@ -183,7 +182,7 @@ impl ButtonStyle for SoftStyle {
         _size: Size,
         _tint: Option<fastframe_ui::Tint>,
     ) -> egui::FontId {
-        crate::theme::medium(13.0)
+        crate::theme::medium(13.5)
     }
 }
 
