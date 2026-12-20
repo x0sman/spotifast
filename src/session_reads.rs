@@ -1536,6 +1536,11 @@ fn header(id: &str, list: &SessionPlaylist) -> Playlist {
         uri: format!("spotify:playlist:{id}"),
         description: non_empty(&attributes.description),
         images: playlist_images(attributes),
+        header_image: attributes
+            .format_attributes
+            .get("header_image_url_desktop")
+            .or_else(|| attributes.format_attributes.get("header_image_url"))
+            .and_then(|url| image_url(url)),
         owner: Owner {
             uri: owner.as_ref().map(|owner| format!("spotify:user:{owner}")),
             id: owner,

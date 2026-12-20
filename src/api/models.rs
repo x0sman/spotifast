@@ -511,6 +511,10 @@ pub struct Playlist {
     pub description: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     pub images: Vec<Image>,
+    /// Wide editorial header banner (`header_image_url_desktop`) from Spotify's
+    /// playlist4 format attributes, when the playlist carries one.
+    #[serde(default)]
+    pub header_image: Option<String>,
     #[serde(default)]
     pub owner: Owner,
     #[serde(default)]
@@ -548,6 +552,9 @@ impl Playlist {
     pub fn fill_from(&mut self, listed: &Playlist) {
         if self.public.is_none() {
             self.public = listed.public;
+        }
+        if self.header_image.is_none() {
+            self.header_image = listed.header_image.clone();
         }
         if self.owner.display_name.is_none() {
             self.owner.display_name = listed.owner.display_name.clone();

@@ -44,6 +44,8 @@ pub(super) struct Hero<'a> {
 #[derive(Default)]
 pub(super) struct HeroImages<'a> {
     pub image: Option<&'a str>,
+    /// Wide editorial banner (`header_image_url_desktop`) for Spotify playlists.
+    pub header_image: Option<&'a str>,
     /// The largest artwork Spotify has, which clicking the cover shows.
     pub enlarged: Option<&'a str>,
     pub previous: Option<&'a str>,
@@ -82,6 +84,7 @@ pub(super) fn hero_images<'a>(
     let thumbnail = crate::api::models::SMALL_ART_WIDTH;
     HeroImages {
         image,
+        header_image: None,
         enlarged: pick_image(images, u32::MAX),
         previous: image.and_then(|image| {
             preview
@@ -97,6 +100,10 @@ pub(super) fn hero_images<'a>(
 }
 
 pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
+    if let Some(banner) = hero.images.header_image {
+        banner_hero(app, ui, &hero, banner);
+        return;
+    }
     let palette = app.palette;
     let art = app.backend.art().clone();
     let softened = hero
@@ -226,6 +233,117 @@ pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
             });
         });
     });
+    ui.add_space(20.0);
+}
+
+/// Spotify's full-width widescreen editorial playlist banner header
+/// (`header_image_url_desktop`), with a dark scrim and bottom-left metadata.
+fn banner_hero(app: &mut App, ui: &mut egui::Ui, hero: &Hero<'_>, banner_url: &str) {
+    let palette = app.palette;
+    let art = app.backend.art().clone();
+    let avail_width = ui.available_width();
+    let height = if avail_width > 720.0 { 290.0 } else { 220.0 };
+    let (alloc_rect, _) = ui.allocate_exact_size(vec2(avail_width, height), Sense::hover());
+    // Bleed past the page's horizontal/top padding to sit edge-to-edge inside the card.
+    let banner_rect = Rect::from_min_max(
+        pos2(
+            alloc_rect.left() - widgets::PAGE_PADDING,
+            alloc_rect.top() - 4.0,
+        ),
+        pos2(alloc_rect.right() + widgets::PAGE_PADDING, alloc_rect.bottom()),
+    );
+    widgets::paint_cover(
+        ui,
+        &palette,
+        Some(banner_url),
+        banner_rect,
+        0.0,
+        Icon::Music,
+        Some(&art),
+    );
+    // Smooth dark scrim so white title, description, and byline remain crisp over any photo.
+    widgets::paint_vertical_gradient(
+        ui,
+        banner_rect,
+        egui::Color32::from_black_alpha(30),
+        egui::Color32::from_black_alpha(195),
+    );
+    let text_palette = Palette {
+        text: egui::Color32::WHITE,
+        secondary: egui::Color32::from_rgb(0xd8, 0xd8, 0xd8),
+        ..palette
+    };
+    let text_rect = Rect::from_min_max(
+        pos2(alloc_rect.left(), alloc_rect.top() + 20.0),
+        pos2(alloc_rect.right(), alloc_rect.bottom() - 20.0),
+    );
+    let mut text_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(text_rect)
+            .layout(Layout::bottom_up(Align::Min)),
+    );
+    text_ui.spacing_mut().item_spacing.y = 6.0;
+    // Bottom-up layout: byline first (at bottom), then description, title, kind.
+    text_ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if let Some(avatar) = &hero.avatar {
+            let size = 20.0;
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+            let url = match avatar {
+                Avatar::Placeholder => None,
+                Avatar::Url(url) => Some(url.as_str()),
+            };
+            widgets::paint_cover(
+                ui,
+                &text_palette,
+                url,
+                rect,
+                size / 2.0,
+                Icon::User,
+                Some(&art),
+            );
+        }
+        for (index, (text, page)) in hero.byline.iter().enumerate() {
+            if index > 0 {
+                theme::text(ui, "•", theme::regular(13.5), text_palette.secondary);
+            }
+            let response = match page {
+                Some(page) => {
+                    let response = theme::link(ui, text, theme::bold(13.5), text_palette.text);
+                    if response.clicked() {
+                        app.actions.push(Action::Open(page.clone()));
+                    }
+                    response
+                }
+                None => theme::text(ui, text, theme::regular(13.5), text_palette.secondary),
+            };
+            if let Some((at, tooltip)) = &hero.byline_tooltip
+                && *at == index
+            {
+                response.on_hover_text(tooltip);
+            }
+        }
+    });
+    if let Some(description) = &hero.description
+        && !description.is_empty()
+    {
+        hero_description(app, &mut text_ui, &text_palette, description);
+    }
+    let width = text_rect.width();
+    let mut size = if avail_width > 720.0 { 72.0 } else { 44.0 };
+    loop {
+        let galley = text_ui.painter().layout_no_wrap(
+            hero.title.to_string(),
+            theme::display_title(size),
+            text_palette.text,
+        );
+        if galley.size().x <= width || size <= 24.0 {
+            break;
+        }
+        size -= 6.0;
+    }
+    theme::text(&mut text_ui, hero.title, theme::display_title(size), text_palette.text);
+    theme::text(&mut text_ui, hero.kind.as_ref(), theme::medium(13.0), text_palette.text);
     ui.add_space(20.0);
 }
 
@@ -3276,6 +3394,8 @@ fn playlist_hero<'a>(
             None => Avatar::Placeholder,
         },
     );
+    let mut images = images;
+    images.header_image = playlist.header_image.as_deref();
     hero(
         app,
         ui,
