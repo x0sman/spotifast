@@ -284,6 +284,62 @@ fn paint_cover_url(
     true
 }
 
+/// Paints a wide editorial banner with Spotify's exact `background-position: 50% 15%`
+/// cover crop and rounded top corners.
+pub fn paint_banner(
+    ui: &Ui,
+    palette: &Palette,
+    url: &str,
+    rect: Rect,
+    corner: CornerRadius,
+    art: Option<&crate::images::ArtLoader>,
+) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    if let Some(art) = art {
+        art.touch(url);
+    }
+    let scaled = (url.starts_with("https://") || url.starts_with("http://"))
+        .then(|| crate::images::scaled_uri(url, cover_copy_pixels(ui, rect)));
+    let uri = scaled.as_deref().unwrap_or(url);
+    let image = egui::Image::new(uri)
+        .texture_options(crate::images::COVER_TEXTURE)
+        .show_loading_spinner(false);
+    let Ok(egui::load::TexturePoll::Ready { texture }) = image.load_for_size(ui.ctx(), rect.size())
+    else {
+        ui.painter().rect_filled(rect, corner, palette.surface);
+        return;
+    };
+    match art {
+        Some(art) => {
+            let [width, height] =
+                [texture.size.x, texture.size.y].map(|side| side.round() as usize);
+            if art.note_texture(url, uri, width, height) {
+                art.release_bytes(url);
+                crate::images::forget_decoded(ui.ctx(), uri);
+            }
+        }
+        None => crate::images::forget_decoded(ui.ctx(), uri),
+    }
+    let image_aspect = texture.size.x / texture.size.y;
+    let rect_aspect = rect.width() / rect.height();
+    let uv = if image_aspect > rect_aspect {
+        let visible_width = rect_aspect / image_aspect;
+        let inset = (1.0 - visible_width) / 2.0;
+        Rect::from_min_max(pos2(inset, 0.0), pos2(1.0 - inset, 1.0))
+    } else {
+        let visible_height = image_aspect / rect_aspect;
+        // Spotify's CSS `background-position: 50% 15%` keeps faces/heads in frame.
+        let top = (1.0 - visible_height) * 0.15;
+        Rect::from_min_max(pos2(0.0, top), pos2(1.0, top + visible_height))
+    };
+    egui::Image::new(texture)
+        .uv(uv)
+        .corner_radius(corner)
+        .paint_at(ui, rect);
+}
+
 fn paint_cover_texture(
     ui: &Ui,
     texture: egui::load::SizedTexture,

@@ -242,7 +242,8 @@ fn banner_hero(app: &mut App, ui: &mut egui::Ui, hero: &Hero<'_>, banner_url: &s
     let palette = app.palette;
     let art = app.backend.art().clone();
     let avail_width = ui.available_width();
-    let height = if avail_width > 720.0 { 290.0 } else { 220.0 };
+    // Matches Spotify Desktop's CSS: `height: 40vh; min-height: 340px`.
+    let height = (ui.ctx().content_rect().height() * 0.40).clamp(340.0, 440.0);
     let (alloc_rect, _) = ui.allocate_exact_size(vec2(avail_width, height), Sense::hover());
     // Bleed past the page's horizontal/top padding to sit edge-to-edge inside the card.
     let banner_rect = Rect::from_min_max(
@@ -252,13 +253,17 @@ fn banner_hero(app: &mut App, ui: &mut egui::Ui, hero: &Hero<'_>, banner_url: &s
         ),
         pos2(alloc_rect.right() + widgets::PAGE_PADDING, alloc_rect.bottom()),
     );
-    widgets::paint_cover(
+    widgets::paint_banner(
         ui,
         &palette,
-        Some(banner_url),
+        banner_url,
         banner_rect,
-        0.0,
-        Icon::Music,
+        egui::CornerRadius {
+            nw: theme::RADIUS,
+            ne: theme::RADIUS,
+            sw: 0,
+            se: 0,
+        },
         Some(&art),
     );
     // Smooth dark scrim so white title, description, and byline remain crisp over any photo.
