@@ -53,8 +53,8 @@ pub(super) struct HeroImages<'a> {
     pub align_thumbnail: bool,
 }
 
-/// The larger of the hero's two cover sizes.
-const HERO_ART: f32 = 212.0;
+/// The larger of the hero's two cover sizes (Spotify Desktop's exact 232px cover).
+const HERO_ART: f32 = 232.0;
 
 /// The artwork widths a page header asks for on this display: its own
 /// cover, and the card's, which the page was likely opened from and so is
@@ -166,72 +166,73 @@ pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
                 Some(app.backend.art()),
             );
         }
-        ui.vertical(|ui| {
-            let width = ui.available_width();
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing.y = 6.0;
-            ui.add_space(cover_size * 0.08);
-            theme::text(ui, hero.kind.as_ref(), theme::medium(12.5), palette.text);
-            let mut size = if cover_size > 200.0 { 68.0 } else { 44.0 };
-            loop {
-                let galley = ui.painter().layout_no_wrap(
-                    hero.title.to_string(),
-                    theme::display_title(size),
-                    palette.text,
+        let text_width = ui.available_width();
+        let (text_rect, _) = ui.allocate_exact_size(vec2(text_width, cover_size), Sense::hover());
+        let mut text_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(text_rect)
+                .layout(Layout::bottom_up(Align::Min)),
+        );
+        text_ui.spacing_mut().item_spacing.y = 8.0;
+        text_ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if let Some(avatar) = &hero.avatar {
+                let size = 24.0;
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+                let url = match avatar {
+                    Avatar::Placeholder => None,
+                    Avatar::Url(url) => Some(url.as_str()),
+                };
+                widgets::paint_cover(
+                    ui,
+                    &palette,
+                    url,
+                    rect,
+                    size / 2.0,
+                    Icon::User,
+                    Some(&art),
                 );
-                if galley.size().x <= width || size <= 24.0 {
-                    break;
-                }
-                size -= 6.0;
             }
-            theme::text(ui, hero.title, theme::display_title(size), palette.text);
-            if let Some(description) = &hero.description
-                && !description.is_empty()
-            {
-                hero_description(app, ui, &palette, description);
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if let Some(avatar) = &hero.avatar {
-                    let size = 18.0;
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-                    let url = match avatar {
-                        Avatar::Placeholder => None,
-                        Avatar::Url(url) => Some(url.as_str()),
-                    };
-                    widgets::paint_cover(
-                        ui,
-                        &palette,
-                        url,
-                        rect,
-                        size / 2.0,
-                        Icon::User,
-                        Some(&art),
-                    );
+            for (index, (text, page)) in hero.byline.iter().enumerate() {
+                if index > 0 {
+                    theme::text(ui, "•", theme::regular(13.5), palette.secondary);
                 }
-                for (index, (text, page)) in hero.byline.iter().enumerate() {
-                    if index > 0 {
-                        theme::text(ui, "•", theme::regular(13.5), palette.secondary);
-                    }
-                    let response = match page {
-                        Some(page) => {
-                            let response =
-                                theme::link(ui, text, theme::semibold(13.5), palette.text);
-                            if response.clicked() {
-                                app.actions.push(Action::Open(page.clone()));
-                            }
-                            response
+                let response = match page {
+                    Some(page) => {
+                        let response = theme::link(ui, text, theme::bold(13.5), palette.text);
+                        if response.clicked() {
+                            app.actions.push(Action::Open(page.clone()));
                         }
-                        None => theme::text(ui, text, theme::regular(13.5), palette.secondary),
-                    };
-                    if let Some((at, tooltip)) = &hero.byline_tooltip
-                        && *at == index
-                    {
-                        response.on_hover_text(tooltip);
+                        response
                     }
+                    None => theme::text(ui, text, theme::regular(13.5), palette.secondary),
+                };
+                if let Some((at, tooltip)) = &hero.byline_tooltip
+                    && *at == index
+                {
+                    response.on_hover_text(tooltip);
                 }
-            });
+            }
         });
+        if let Some(description) = &hero.description
+            && !description.is_empty()
+        {
+            hero_description(app, &mut text_ui, &palette, description);
+        }
+        let mut size = if cover_size > 200.0 { 84.0 } else { 44.0 };
+        loop {
+            let galley = text_ui.painter().layout_no_wrap(
+                hero.title.to_string(),
+                theme::display_title(size),
+                palette.text,
+            );
+            if galley.size().x <= text_width || size <= 24.0 {
+                break;
+            }
+            size -= 6.0;
+        }
+        theme::text(&mut text_ui, hero.title, theme::display_title(size), palette.text);
+        theme::text(&mut text_ui, hero.kind.as_ref(), theme::medium(13.0), palette.text);
     });
     ui.add_space(20.0);
 }
@@ -3314,6 +3315,11 @@ pub fn album(app: &mut App, ui: &mut egui::Ui, id: &str) {
                     palette.dim,
                 );
             }
+            if let Some(primary) = album.artists.first()
+                && let Some(artist_id) = primary.id.as_deref()
+            {
+                more_by_artist(app, ui, artist_id, &primary.name, &album.id);
+            }
         }
         Loadable::Loading | Loadable::NotLoaded => {
             if let Some(album) = &preview {
@@ -3541,6 +3547,21 @@ fn album_hero(
         song_count(app.locale, count)
     };
     byline.push((count_text, None));
+    let avatar = album
+        .artists
+        .first()
+        .and_then(|artist| artist.id.as_deref())
+        .and_then(|artist_id| {
+            if !app.artist_pages.contains_key(artist_id) {
+                app.ensure_loaded(Page::Artist(artist_id.to_string()));
+            }
+            app.artist_pages
+                .get(artist_id)
+                .and_then(|page| page.artist.get())
+                .or_else(|| app.known_artist(artist_id))
+                .and_then(|artist| pick_image(&artist.images, 64))
+                .map(|url| Avatar::Url(url.to_string()))
+        });
     let images = hero_images(
         &album.images,
         preview.map(|album| album.images.as_slice()),
@@ -3558,8 +3579,103 @@ fn album_hero(
             description: None,
             byline,
             byline_tooltip,
-            avatar: None,
+            avatar,
             round: false,
+        },
+    );
+}
+
+/// Spotify's "More by {Artist}" / "Daha fazla {Artist}" horizontal shelf at the
+/// bottom of an album or single page, with a "See discography" link.
+fn more_by_artist(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    artist_id: &str,
+    artist_name: &str,
+    current_album_id: &str,
+) {
+    if !app.artist_pages.contains_key(artist_id) {
+        app.ensure_loaded(Page::Artist(artist_id.to_string()));
+    }
+    let others: Vec<Album> = app
+        .artist_pages
+        .get(artist_id)
+        .and_then(|page| page.albums.get(page.filter.groups()))
+        .map(|list| {
+            let mut seen = std::collections::HashSet::new();
+            list.items
+                .iter()
+                .filter(|other| {
+                    other.id != current_album_id && seen.insert(other.name.to_lowercase())
+                })
+                .take(10)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if others.is_empty() {
+        return;
+    }
+    let palette = app.palette;
+    let is_tr = app.locale.tag().starts_with("tr");
+    let heading = if is_tr {
+        format!("Daha fazla {artist_name}")
+    } else {
+        format!("More by {artist_name}")
+    };
+    let see_all = if is_tr {
+        "Diskografiye bak"
+    } else {
+        "See discography"
+    };
+    ui.add_space(32.0);
+    let (clicked_heading, clicked_all) = egui::Sides::new().shrink_left().show(
+        ui,
+        |ui| theme::link(ui, &heading, theme::bold(20.0), palette.text).clicked(),
+        |ui| theme::link(ui, see_all, theme::bold(13.0), palette.secondary).clicked(),
+    );
+    if clicked_heading || clicked_all {
+        app.actions
+            .push(Action::Open(Page::Artist(artist_id.to_string())));
+    }
+    ui.add_space(8.0);
+    let card_art = app.art_px(widgets::CARD_ART);
+    crate::autoscroll::show(
+        ui,
+        ("more-by-artist", artist_id),
+        egui::ScrollArea::horizontal(),
+        egui::Vec2b::new(true, false),
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = widgets::CARD_GAP / 2.0;
+                for other in &others {
+                    let subtitle = other.year().unwrap_or("");
+                    let context_here =
+                        app.playing_context_uri().as_deref() == Some(other.uri.as_str());
+                    let playing_here = context_here && app.believed_playing();
+                    let card = widgets::card(
+                        ui,
+                        app,
+                        pick_image(&other.images, card_art),
+                        &other.name,
+                        subtitle,
+                        widgets::CardCover::square(playing_here),
+                    );
+                    if card.play {
+                        if context_here {
+                            app.actions.push(Action::TogglePlay);
+                        } else {
+                            app.actions.push(Action::PlayContext {
+                                uri: other.uri.clone(),
+                                offset_uri: None,
+                                offset_index: None,
+                            });
+                        }
+                    } else if card.clicked {
+                        app.actions.push(Action::Open(Page::Album(other.id.clone())));
+                    }
+                }
+            });
         },
     );
 }

@@ -804,6 +804,21 @@ pub fn art_palette(bytes: &[u8]) -> Result<Vec<[u8; 3]>, String> {
             None => groups.push((weight, colour)),
         }
     }
+    // Prefer a vivid saturated hue over neutral grey/black backgrounds (e.g. a red
+    // title on a dark charcoal cover), matching Spotify's album header colour picker.
+    let accent_index = groups
+        .iter()
+        .enumerate()
+        .filter(|(_, (weight, colour))| has_hue(*colour) && (*weight as f32) >= total * 0.025)
+        .max_by_key(|(_, (weight, colour))| {
+            let hsv = egui::ecolor::Hsva::from_srgb(*colour);
+            ((*weight as f32) * (1.0 + hsv.s * 3.5)) as u64
+        })
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    if accent_index != 0 {
+        groups.swap(0, accent_index);
+    }
     // The accent leads whatever its group weighs: it is the colour the
     // interface is tinted with, and the visualizer's bass when it is a hue.
     groups[1..].sort_by_key(|(weight, _)| std::cmp::Reverse(*weight));

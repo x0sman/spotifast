@@ -126,7 +126,7 @@ impl Palette {
         let max = r.max(g).max(b);
         let min = r.min(g).min(b);
         let lightness = (max + min) / 2.0;
-        let target = if self.dark { 0.30 } else { 0.72 };
+        let target = if self.dark { 0.38 } else { 0.72 };
         let (r, g, b) = if lightness < 0.01 {
             (target, target, target)
         } else {

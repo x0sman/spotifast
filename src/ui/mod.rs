@@ -608,7 +608,7 @@ fn header_wash(
     art: Option<Color32>,
 ) -> Option<(Color32, Color32)> {
     if let Some(art) = art {
-        let strength = if overview { 0.45 } else { 0.85 };
+        let strength = if overview { 0.45 } else { 0.90 };
         return Some((blend(palette.window, art, strength), palette.window));
     }
     (palette.tint.a() > 0).then_some((palette.tint, Color32::TRANSPARENT))
@@ -619,7 +619,7 @@ fn header_wash(
 fn header_rect(panel: Rect, scrolled: f32) -> Rect {
     Rect::from_min_size(
         panel.min - vec2(0.0, scrolled.max(0.0)),
-        vec2(panel.width(), 340.0),
+        vec2(panel.width(), 380.0),
     )
 }
 

@@ -2719,7 +2719,7 @@ msgstr ""
 
 #: src/api/models.rs:296
 msgid "Single"
-msgstr "Tekli"
+msgstr "Single"
 
 #: src/api/models.rs:297
 msgid "Compilation"
