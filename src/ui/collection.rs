@@ -3552,9 +3552,6 @@ fn album_hero(
         .first()
         .and_then(|artist| artist.id.as_deref())
         .and_then(|artist_id| {
-            if !app.artist_pages.contains_key(artist_id) {
-                app.ensure_loaded(Page::Artist(artist_id.to_string()));
-            }
             app.artist_pages
                 .get(artist_id)
                 .and_then(|page| page.artist.get())
@@ -3586,7 +3583,8 @@ fn album_hero(
 }
 
 /// Spotify's "More by {Artist}" / "Daha fazla {Artist}" horizontal shelf at the
-/// bottom of an album or single page, with a "See discography" link.
+/// bottom of an album or single page. Uses cached artist discography with zero
+/// extra Web API requests, and offers a one-click load button when not cached yet.
 fn more_by_artist(
     app: &mut App,
     ui: &mut egui::Ui,
@@ -3594,9 +3592,7 @@ fn more_by_artist(
     artist_name: &str,
     current_album_id: &str,
 ) {
-    if !app.artist_pages.contains_key(artist_id) {
-        app.ensure_loaded(Page::Artist(artist_id.to_string()));
-    }
+    let loaded = app.artist_pages.contains_key(artist_id);
     let others: Vec<Album> = app
         .artist_pages
         .get(artist_id)
@@ -3613,9 +3609,6 @@ fn more_by_artist(
                 .collect()
         })
         .unwrap_or_default();
-    if others.is_empty() {
-        return;
-    }
     let palette = app.palette;
     let is_tr = app.locale.tag().starts_with("tr");
     let heading = if is_tr {
@@ -3628,6 +3621,25 @@ fn more_by_artist(
     } else {
         "See discography"
     };
+    if !loaded {
+        let load_label = if is_tr { "Göster" } else { "Show" };
+        ui.add_space(28.0);
+        let (clicked_heading, clicked_load) = egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| theme::link(ui, &heading, theme::bold(20.0), palette.text).clicked(),
+            |ui| theme::soft_button(ui, &palette, None, load_label, false).clicked(),
+        );
+        if clicked_heading {
+            app.actions
+                .push(Action::Open(Page::Artist(artist_id.to_string())));
+        } else if clicked_load {
+            app.ensure_loaded(Page::Artist(artist_id.to_string()));
+        }
+        return;
+    }
+    if others.is_empty() {
+        return;
+    }
     ui.add_space(32.0);
     let (clicked_heading, clicked_all) = egui::Sides::new().shrink_left().show(
         ui,
