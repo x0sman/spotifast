@@ -11,13 +11,49 @@ use std::sync::Arc;
 use super::wmp::xml;
 use super::{Bitmap, Sprite};
 
+/// A bundled TrueType/OpenType font from a `.wal` archive together with its
+/// non-ASCII Latin glyph coverage parsed from its `cmap` table.
+#[derive(Clone)]
+pub struct WalFont {
+    pub bytes: Arc<[u8]>,
+    covered_latin: HashSet<char>,
+}
+
+impl WalFont {
+    fn from_bytes(bytes: Arc<[u8]>) -> Self {
+        let covered_latin = parse_cmap_latin_coverage(&bytes);
+        Self {
+            bytes,
+            covered_latin,
+        }
+    }
+
+    /// Keeps characters supported by the skin font verbatim, folds accented
+    /// Latin letters (such as Turkish `ğ, ş, ı, İ, ö, ü, ç`) that are missing
+    /// from this font's `cmap` onto their ASCII base letters so pixel fonts
+    /// keep a uniform look, and leaves non-Latin scripts untouched for fallback.
+    pub fn prepare_text(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for c in text.chars() {
+            if c.is_ascii() || self.covered_latin.contains(&c) {
+                out.push(c);
+            } else if let Some(folded) = fold_accented_latin(c) {
+                out.push(folded);
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+}
+
 /// A parsed Winamp Modern (`.wal`) skin ready for the mini player.
 pub struct Wal {
     pub width: u32,
     pub height: u32,
     pub bitmaps: HashMap<String, Arc<Bitmap>>,
     /// Bundled TrueType/OpenType fonts keyed by `<truetypefont id="...">`.
-    pub fonts: HashMap<String, Arc<[u8]>>,
+    pub fonts: HashMap<String, WalFont>,
     /// Preferred bundled font ID for playlist/title text when none is specified.
     pub default_font: Option<String>,
     pub nodes: Vec<WalNode>,
@@ -381,27 +417,27 @@ impl Wal {
             .and_then(|path| lookup_file(&files, path))
             .and_then(|bytes| Bitmap::decode(bytes));
 
-        let mut loaded_font_files: HashMap<String, Arc<[u8]>> = HashMap::new();
-        let mut fonts: HashMap<String, Arc<[u8]>> = HashMap::new();
+        let mut loaded_font_files: HashMap<String, WalFont> = HashMap::new();
+        let mut fonts: HashMap<String, WalFont> = HashMap::new();
         for (id, file) in &state.font_defs {
             let key = normalize_path(file);
-            let bytes = if let Some(existing) = loaded_font_files.get(&key) {
-                Arc::clone(existing)
+            let font = if let Some(existing) = loaded_font_files.get(&key) {
+                existing.clone()
             } else if let Some(raw) = lookup_file(&files, file) {
-                let arc: Arc<[u8]> = Arc::from(raw);
-                loaded_font_files.insert(key, Arc::clone(&arc));
-                arc
+                let parsed = WalFont::from_bytes(Arc::from(raw));
+                loaded_font_files.insert(key, parsed.clone());
+                parsed
             } else {
                 continue;
             };
-            fonts.insert(id.clone(), bytes);
+            fonts.insert(id.clone(), font);
         }
         if fonts.is_empty()
             && let Some((_, raw)) = files
                 .iter()
                 .find(|(k, _)| k.ends_with(".ttf") || k.ends_with(".otf"))
         {
-            fonts.insert("default".into(), Arc::from(raw.as_slice()));
+            fonts.insert("default".into(), WalFont::from_bytes(Arc::from(raw.as_slice())));
         }
         let default_font = [
             "component.font",
@@ -1593,6 +1629,161 @@ fn node_bounds(node: &WalNode, bitmaps: &HashMap<String, Arc<Bitmap>>) -> (i32, 
         | WalNode::Text { x, y, w, h, .. }
         | WalNode::Vis { x, y, w, h, .. } => (*x, *y, *w, *h),
     }
+}
+
+fn fold_accented_latin(c: char) -> Option<char> {
+    Some(match c {
+        'ğ' => 'g',
+        'Ğ' => 'G',
+        'ş' => 's',
+        'Ş' => 'S',
+        'ı' | 'î' | 'í' | 'ì' | 'ï' => 'i',
+        'İ' | 'Î' | 'Í' | 'Ì' | 'Ï' => 'I',
+        'ö' | 'ô' | 'ó' | 'ò' | 'õ' | 'ø' => 'o',
+        'Ö' | 'Ô' | 'Ó' | 'Ò' | 'Õ' | 'Ø' => 'O',
+        'ü' | 'û' | 'ú' | 'ù' => 'u',
+        'Ü' | 'Û' | 'Ú' | 'Ù' => 'U',
+        'ç' => 'c',
+        'Ç' => 'C',
+        'â' | 'á' | 'à' | 'ä' | 'ã' | 'å' => 'a',
+        'Â' | 'Á' | 'À' | 'Ä' | 'Ã' | 'Å' => 'A',
+        'é' | 'è' | 'ê' | 'ë' => 'e',
+        'É' | 'È' | 'Ê' | 'Ë' => 'E',
+        'ñ' => 'n',
+        'Ñ' => 'N',
+        'ý' | 'ÿ' => 'y',
+        'Ý' => 'Y',
+        '\u{2018}' | '\u{2019}' => '\'',
+        '\u{201c}' | '\u{201d}' => '"',
+        '\u{2013}' | '\u{2014}' | '\u{2212}' => '-',
+        _ => return None,
+    })
+}
+
+fn read_be_u16(data: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_be_bytes([*data.get(off)?, *data.get(off + 1)?]))
+}
+
+fn read_be_u32(data: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_be_bytes([
+        *data.get(off)?,
+        *data.get(off + 1)?,
+        *data.get(off + 2)?,
+        *data.get(off + 3)?,
+    ]))
+}
+
+/// Scans an OpenType/TrueType font's `cmap` (formats 4 and 12) for non-ASCII
+/// Latin/punctuation characters that map to a non-`.notdef` glyph.
+fn parse_cmap_latin_coverage(data: &[u8]) -> HashSet<char> {
+    let mut covered = HashSet::new();
+    let Some(num_tables) = read_be_u16(data, 4) else {
+        return covered;
+    };
+    let mut cmap_off = None;
+    for i in 0..usize::from(num_tables) {
+        let rec = 12 + i * 16;
+        if data.get(rec..rec + 4) == Some(b"cmap") {
+            cmap_off = read_be_u32(data, rec + 8).map(|v| v as usize);
+            break;
+        }
+    }
+    let Some(cmap_off) = cmap_off else {
+        return covered;
+    };
+    let Some(num_sub) = read_be_u16(data, cmap_off + 2) else {
+        return covered;
+    };
+
+    const CANDIDATES: &[char] = &[
+        'ğ', 'Ğ', 'ş', 'Ş', 'ı', 'İ', 'ö', 'Ö', 'ü', 'Ü', 'ç', 'Ç', 'â', 'Â', 'á', 'Á', 'à', 'À',
+        'ä', 'Ä', 'ã', 'Ã', 'å', 'Å', 'é', 'É', 'è', 'È', 'ê', 'Ê', 'ë', 'Ë', 'î', 'Î', 'í', 'Í',
+        'ì', 'Ì', 'ï', 'Ï', 'ô', 'Ô', 'ó', 'Ó', 'ò', 'Ò', 'õ', 'Õ', 'ø', 'Ø', 'û', 'Û', 'ú', 'Ú',
+        'ù', 'Ù', 'ñ', 'Ñ', 'ý', 'Ý', 'ÿ', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}',
+        '\u{2013}', '\u{2014}', '\u{2212}',
+    ];
+
+    for i in 0..usize::from(num_sub) {
+        let rec = cmap_off + 4 + i * 8;
+        let Some(sub_rel) = read_be_u32(data, rec + 4) else {
+            continue;
+        };
+        let off = cmap_off + sub_rel as usize;
+        let Some(fmt) = read_be_u16(data, off) else {
+            continue;
+        };
+        if fmt == 4 {
+            let Some(seg_x2) = read_be_u16(data, off + 6) else {
+                continue;
+            };
+            let seg_count = usize::from(seg_x2 / 2);
+            let end_base = off + 14;
+            let start_base = end_base + 2 * seg_count + 2;
+            let delta_base = start_base + 2 * seg_count;
+            let range_base = delta_base + 2 * seg_count;
+            for &ch in CANDIDATES {
+                let code = ch as u32;
+                if code > 0xFFFE {
+                    continue;
+                }
+                let code16 = code as u16;
+                for s in 0..seg_count {
+                    let (Some(end_c), Some(start_c)) = (
+                        read_be_u16(data, end_base + s * 2),
+                        read_be_u16(data, start_base + s * 2),
+                    ) else {
+                        break;
+                    };
+                    if code16 < start_c || code16 > end_c || end_c == 0xFFFF {
+                        continue;
+                    }
+                    let (Some(delta), Some(range_off)) = (
+                        read_be_u16(data, delta_base + s * 2),
+                        read_be_u16(data, range_base + s * 2),
+                    ) else {
+                        break;
+                    };
+                    let gid = if range_off == 0 {
+                        code16.wrapping_add(delta)
+                    } else {
+                        let idx_pos = range_base
+                            + s * 2
+                            + usize::from(range_off)
+                            + usize::from(code16 - start_c) * 2;
+                        match read_be_u16(data, idx_pos) {
+                            Some(0) | None => 0,
+                            Some(raw_gid) => raw_gid.wrapping_add(delta),
+                        }
+                    };
+                    if gid != 0 {
+                        covered.insert(ch);
+                    }
+                    break;
+                }
+            }
+        } else if fmt == 12 {
+            let Some(num_groups) = read_be_u32(data, off + 12) else {
+                continue;
+            };
+            for g in 0..num_groups as usize {
+                let g_off = off + 16 + g * 12;
+                let (Some(start_c), Some(end_c), Some(start_gid)) = (
+                    read_be_u32(data, g_off),
+                    read_be_u32(data, g_off + 4),
+                    read_be_u32(data, g_off + 8),
+                ) else {
+                    break;
+                };
+                for &ch in CANDIDATES {
+                    let code = ch as u32;
+                    if code >= start_c && code <= end_c && start_gid + (code - start_c) != 0 {
+                        covered.insert(ch);
+                    }
+                }
+            }
+        }
+    }
+    covered
 }
 
 #[allow(clippy::too_many_arguments)]
