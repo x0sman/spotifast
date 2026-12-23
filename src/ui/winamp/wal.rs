@@ -12,7 +12,7 @@ use crate::app::{App, NowPlaying};
 use crate::model::Action;
 use crate::player::RepeatMode;
 use crate::skin::Bitmap;
-use crate::skin::wal::{TextAlign, Wal, WalNode};
+use crate::skin::wal::{TextAlign, Wal, WalNode, WalPlaylist};
 use crate::theme;
 use crate::vis;
 
@@ -60,9 +60,16 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
     let ctx = ui.ctx().clone();
     let unit = unit(app, &ctx);
     let playlist_open = app.settings.playlist_open;
-    let playlist_h = if playlist_open { 220.0 * unit } else { 0.0 };
     let deck_size = vec2(wal.width as f32, wal.height as f32) * unit;
-    let total_size = vec2(deck_size.x, deck_size.y + playlist_h);
+    let (pl_w, pl_h) = if playlist_open {
+        match &wal.playlist {
+            Some(pl) => (pl.width as f32 * unit, pl.height as f32 * unit),
+            None => (deck_size.x, 220.0 * unit),
+        }
+    } else {
+        (0.0, 0.0)
+    };
+    let total_size = vec2(deck_size.x.max(pl_w), deck_size.y + pl_h);
     fit_view(&ctx, total_size);
 
     let skin_ptr = Arc::as_ptr(wal) as usize;
@@ -451,13 +458,250 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
             });
 
             if playlist_open {
-                let pl_rect = Rect::from_min_size(
-                    pos2(origin.x, origin.y + deck_size.y),
-                    vec2(deck_size.x, playlist_h),
-                );
-                draw_playlist_drawer(app, ui, pl_rect, unit, now.as_ref());
+                let pl_origin = pos2(origin.x, origin.y + deck_size.y);
+                if let Some(pl) = &wal.playlist {
+                    draw_skin_playlist(app, ui, &ctx, wal, pl, skin_ptr, pl_origin, unit, now.as_ref());
+                } else {
+                    let pl_rect = Rect::from_min_size(pl_origin, vec2(deck_size.x, pl_h));
+                    draw_playlist_drawer(app, ui, pl_rect, unit, now.as_ref());
+                }
             }
         });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_skin_playlist(
+    app: &mut App,
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    wal: &Wal,
+    pl: &WalPlaylist,
+    skin_ptr: usize,
+    origin: egui::Pos2,
+    unit: f32,
+    now: Option<&NowPlaying>,
+) {
+    // 1. Draw the skin's own playlist frame layers in XML order (background, edges, corners).
+    for node in &pl.nodes {
+        if let WalNode::Layer { x, y, w, h, image } = node
+            && let Some(bmp) = wal.bitmaps.get(image)
+        {
+            let tex = texture_for(ctx, skin_ptr, image, bmp);
+            let bw = w.unwrap_or(bmp.width) as f32;
+            let bh = h.unwrap_or(bmp.height) as f32;
+            let rect = Rect::from_min_size(
+                origin + vec2(*x as f32, *y as f32) * unit,
+                vec2(bw, bh) * unit,
+            );
+            ui.painter().image(
+                tex.id(),
+                rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+    }
+
+    // 2. Build track rows (currently playing + queued tracks).
+    let mut rows: Vec<(String, u32, Option<usize>)> = Vec::new();
+    let mut queue_uris: Vec<String> = Vec::new();
+    if let Some(now) = now {
+        let label = if now.subtitle.is_empty() {
+            now.title.clone()
+        } else {
+            format!("{} - {}", now.subtitle, now.title)
+        };
+        rows.push((label, now.duration_ms, None));
+    }
+    if let Some(queue) = app.queue.get() {
+        for item in &queue.queue {
+            let uri = item.uri().to_string();
+            let q_idx = queue_uris.len();
+            queue_uris.push(uri);
+            let artist = item.subtitle();
+            let label = if artist.is_empty() {
+                item.name().to_string()
+            } else {
+                format!("{artist} - {}", item.name())
+            };
+            rows.push((label, item.duration_ms(), Some(q_idx)));
+        }
+    }
+
+    // 3. Draw the track list inside the skin's exact standardframe content rectangle
+    //    using the skin's own `wasabi.list.*` / `pledit.*` colors.
+    let (cx, cy, cw, ch) = pl.content;
+    let list_rect = Rect::from_min_size(
+        origin + vec2(cx as f32, cy as f32) * unit,
+        vec2(cw as f32, ch as f32) * unit,
+    );
+    let bg = Color32::from_rgb(pl.colors.bg[0], pl.colors.bg[1], pl.colors.bg[2]);
+    let text_c = Color32::from_rgb(pl.colors.text[0], pl.colors.text[1], pl.colors.text[2]);
+    let current_c = Color32::from_rgb(
+        pl.colors.current[0],
+        pl.colors.current[1],
+        pl.colors.current[2],
+    );
+    let sel_bg = Color32::from_rgb(
+        pl.colors.selected_bg[0],
+        pl.colors.selected_bg[1],
+        pl.colors.selected_bg[2],
+    );
+    let sel_text = Color32::from_rgb(
+        pl.colors.selected_text[0],
+        pl.colors.selected_text[1],
+        pl.colors.selected_text[2],
+    );
+
+    ui.painter().rect_filled(list_rect, 0.0, bg);
+    let mut list_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(list_rect.shrink(2.0 * unit))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    list_ui.set_clip_rect(list_rect);
+    let row_font = FontId::proportional((10.5 * unit).clamp(8.5, 16.0));
+    let row_h = 16.0 * unit;
+    egui::ScrollArea::vertical()
+        .id_salt(("wal-skin-playlist-scroll", skin_ptr))
+        .auto_shrink([false, false])
+        .show(&mut list_ui, |ui| {
+            for (idx, (label, dur_ms, queued_idx)) in rows.iter().enumerate() {
+                let (row_rect, resp) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                let is_current = queued_idx.is_none();
+                if is_current || resp.hovered() {
+                    ui.painter().rect_filled(row_rect, 0.0, sel_bg);
+                }
+                let color = if is_current {
+                    current_c
+                } else if resp.hovered() {
+                    sel_text
+                } else {
+                    text_c
+                };
+                let secs = dur_ms / 1000;
+                let dur_text = format!("{}:{:02}", secs / 60, secs % 60);
+                let time_w = 32.0 * unit;
+                let title_clip = Rect::from_min_max(
+                    row_rect.min,
+                    pos2(row_rect.right() - time_w, row_rect.bottom()),
+                );
+                ui.painter().with_clip_rect(title_clip).text(
+                    pos2(row_rect.left() + 3.0 * unit, row_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    format!("{}. {label}", idx + 1),
+                    row_font.clone(),
+                    color,
+                );
+                ui.painter().text(
+                    pos2(row_rect.right() - 3.0 * unit, row_rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    dur_text,
+                    row_font.clone(),
+                    color,
+                );
+                if (resp.double_clicked() || resp.clicked())
+                    && let Some(q_idx) = queued_idx
+                {
+                    app.actions.push(Action::PlayUris {
+                        uris: queue_uris.clone(),
+                        index: *q_idx as u32,
+                    });
+                }
+            }
+        });
+
+    // 4. Draw the skin's own playlist buttons and title/info text on top of the frame.
+    let total_secs: u64 = rows.iter().map(|(_, dur, _)| u64::from(*dur) / 1000).sum();
+    let pe_info = format!("{} ITEMS  {:02}:{:02}", rows.len(), total_secs / 60, total_secs % 60);
+
+    for (index, node) in pl.nodes.iter().enumerate() {
+        match node {
+            WalNode::Button {
+                id,
+                x,
+                y,
+                w,
+                h,
+                action,
+                image,
+                hover_image,
+                down_image,
+                tooltip,
+                ..
+            } => {
+                let base_bmp = image.as_ref().and_then(|k| wal.bitmaps.get(k));
+                let bw = w.unwrap_or_else(|| base_bmp.map_or(14, |b| b.width)) as f32;
+                let bh = h.unwrap_or_else(|| base_bmp.map_or(14, |b| b.height)) as f32;
+                let rect = Rect::from_min_size(
+                    origin + vec2(*x as f32, *y as f32) * unit,
+                    vec2(bw, bh) * unit,
+                );
+                let resp = ui.interact(
+                    rect,
+                    Id::unique(("wal-pl-btn", skin_ptr, index)),
+                    Sense::click(),
+                );
+                let chosen = if resp.is_pointer_button_down_on() {
+                    down_image.as_ref().or(hover_image.as_ref()).or(image.as_ref())
+                } else if resp.hovered() {
+                    hover_image.as_ref().or(image.as_ref())
+                } else {
+                    image.as_ref()
+                };
+                if let Some(img_id) = chosen
+                    && let Some(bmp) = wal.bitmaps.get(img_id)
+                {
+                    let tex = texture_for(ctx, skin_ptr, img_id, bmp);
+                    ui.painter().image(
+                        tex.id(),
+                        rect,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                if resp.clicked() && (action == "CLOSE" || id.contains("close")) {
+                    app.actions.push(Action::ToggleWinampPlaylist);
+                }
+                if !tooltip.is_empty() {
+                    resp.on_hover_text(tooltip);
+                }
+            }
+            WalNode::Text {
+                x,
+                y,
+                w,
+                h,
+                display,
+                color,
+                font_size,
+                align,
+                ..
+            } => {
+                let text = match display.as_str() {
+                    "componentname" => "PLAYLIST".to_string(),
+                    "pe_info" => pe_info.clone(),
+                    _ => continue,
+                };
+                let rect = Rect::from_min_size(
+                    origin + vec2(*x as f32, *y as f32) * unit,
+                    vec2(*w as f32, *h as f32) * unit,
+                );
+                let color = Color32::from_rgb(color[0], color[1], color[2]);
+                let font = FontId::proportional((*font_size * 0.85 * unit).clamp(7.0, 24.0));
+                let (pos, align2) = match align {
+                    TextAlign::Left => (pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER),
+                    TextAlign::Center => (rect.center(), Align2::CENTER_CENTER),
+                    TextAlign::Right => (pos2(rect.right(), rect.center().y), Align2::RIGHT_CENTER),
+                };
+                ui.painter()
+                    .with_clip_rect(rect)
+                    .text(pos, align2, text, font, color);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn draw_playlist_drawer(

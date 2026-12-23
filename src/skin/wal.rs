@@ -17,7 +17,28 @@ pub struct Wal {
     pub height: u32,
     pub bitmaps: HashMap<String, Arc<Bitmap>>,
     pub nodes: Vec<WalNode>,
+    pub playlist: Option<WalPlaylist>,
     pub screenshot: Option<Bitmap>,
+}
+
+/// Skin-native Playlist Editor window parsed from `<container id="pledit">`
+/// and/or `wasabi.standardframe.*` in the `.wal` archive.
+pub struct WalPlaylist {
+    pub width: u32,
+    pub height: u32,
+    pub nodes: Vec<WalNode>,
+    /// Inner track-list rectangle `(x, y, w, h)` in skin coordinates.
+    pub content: (i32, i32, u32, u32),
+    pub colors: WalListColors,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WalListColors {
+    pub bg: [u8; 3],
+    pub text: [u8; 3],
+    pub current: [u8; 3],
+    pub selected_bg: [u8; 3],
+    pub selected_text: [u8; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -100,15 +121,38 @@ struct BitmapDef {
     crop: Option<(u32, u32, u32, u32)>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct RelGeom {
+    relatx: bool,
+    relaty: bool,
+    relatw: bool,
+    relath: bool,
+    raw_w: Option<i32>,
+    raw_h: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ContentSpec {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    relatx: bool,
+    relaty: bool,
+    relatw: bool,
+    relath: bool,
+}
+
 #[derive(Clone, Debug)]
 enum RawItem {
     GroupRef {
         id: String,
         x: i32,
         y: i32,
+        geom: RelGeom,
         visible: bool,
     },
-    Node(WalNode),
+    Node(WalNode, RelGeom),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -116,6 +160,7 @@ struct RawGroup {
     background: Option<String>,
     w: Option<u32>,
     h: Option<u32>,
+    content_spec: Option<ContentSpec>,
     items: Vec<RawItem>,
 }
 
@@ -126,6 +171,9 @@ struct RawLayout {
     background: Option<String>,
     w: Option<u32>,
     h: Option<u32>,
+    min_w: Option<u32>,
+    min_h: Option<u32>,
+    default_h: Option<u32>,
     items: Vec<RawItem>,
 }
 
@@ -133,6 +181,7 @@ struct RawLayout {
 struct ParseState {
     screenshot: Option<String>,
     bitmap_defs: HashMap<String, BitmapDef>,
+    colors: HashMap<String, [u8; 3]>,
     groupdefs: HashMap<String, RawGroup>,
     layouts: Vec<RawLayout>,
     visited: HashSet<String>,
@@ -221,13 +270,18 @@ impl Wal {
             });
         }
         let mut group_stack = HashSet::new();
+        let mut ignored_content = None;
         flatten_items(
             &layout.items,
             0,
             0,
+            layout.w.unwrap_or(0) as i32,
+            layout.h.unwrap_or(0) as i32,
+            false,
             &state.groupdefs,
             &mut group_stack,
             &mut nodes,
+            &mut ignored_content,
         );
 
         // Determine layout dimensions.
@@ -299,11 +353,14 @@ impl Wal {
             .and_then(|path| lookup_file(&files, path))
             .and_then(|bytes| Bitmap::decode(bytes));
 
+        let playlist = build_playlist(&state, &bitmaps, width);
+
         Some(Self {
             width,
             height,
             bitmaps,
             nodes,
+            playlist,
             screenshot,
         })
     }
@@ -535,6 +592,47 @@ fn attr_u32(attrs: &HashMap<String, String>, key: &str) -> Option<u32> {
         .map(|v| v as u32)
 }
 
+fn attr_opt_i32(attrs: &HashMap<String, String>, key: &str) -> Option<i32> {
+    attrs
+        .get(key)
+        .and_then(|v| v.trim().parse::<i32>().ok())
+}
+
+fn attr_flag(attrs: &HashMap<String, String>, key: &str) -> bool {
+    attrs.get(key).is_some_and(|v| v.trim() == "1")
+}
+
+fn parse_rel_geom(attrs: &HashMap<String, String>) -> RelGeom {
+    RelGeom {
+        relatx: attr_flag(attrs, "relatx"),
+        relaty: attr_flag(attrs, "relaty"),
+        relatw: attr_flag(attrs, "relatw"),
+        relath: attr_flag(attrs, "relath"),
+        raw_w: attr_opt_i32(attrs, "w"),
+        raw_h: attr_opt_i32(attrs, "h"),
+    }
+}
+
+fn parse_content_spec(param: &str) -> Option<ContentSpec> {
+    let vals: Vec<i32> = param
+        .split(',')
+        .filter_map(|p| p.trim().parse::<i32>().ok())
+        .collect();
+    if vals.len() < 4 {
+        return None;
+    }
+    Some(ContentSpec {
+        x: vals[0],
+        y: vals[1],
+        w: vals[2],
+        h: vals[3],
+        relatx: vals.get(4).copied().unwrap_or(0) != 0,
+        relaty: vals.get(5).copied().unwrap_or(0) != 0,
+        relatw: vals.get(6).copied().unwrap_or(1) != 0,
+        relath: vals.get(7).copied().unwrap_or(1) != 0,
+    })
+}
+
 fn attr_id(attrs: &HashMap<String, String>, key: &str) -> Option<String> {
     attrs
         .get(key)
@@ -602,6 +700,14 @@ fn walk_xml(
             register_bitmap(&attrs, state);
             return;
         }
+        "color" => {
+            if let Some(id) = attr_id(&attrs, "id")
+                && let Some(val) = attrs.get("value")
+            {
+                state.colors.insert(id, parse_rgb(Some(val), [255, 255, 255]));
+            }
+            return;
+        }
         "container" => {
             let cid = attr_id(&attrs, "id");
             for child in &node.children {
@@ -611,13 +717,17 @@ fn walk_xml(
         }
         "layout" => {
             let mut items = Vec::new();
-            collect_items(files, path, &node.children, state, &mut items);
+            let mut ignored_spec = None;
+            collect_items(files, path, &node.children, state, &mut items, &mut ignored_spec);
             state.layouts.push(RawLayout {
                 id: attr_id(&attrs, "id").unwrap_or_else(|| "normal".into()),
                 container_id: container_id.unwrap_or_default().to_string(),
                 background: attr_id(&attrs, "background"),
                 w: attr_u32(&attrs, "w"),
                 h: attr_u32(&attrs, "h"),
+                min_w: attr_u32(&attrs, "minimum_w"),
+                min_h: attr_u32(&attrs, "minimum_h"),
+                default_h: attr_u32(&attrs, "default_h"),
                 items,
             });
             return;
@@ -625,13 +735,15 @@ fn walk_xml(
         "groupdef" => {
             if let Some(id) = attr_id(&attrs, "id") {
                 let mut items = Vec::new();
-                collect_items(files, path, &node.children, state, &mut items);
+                let mut content_spec = None;
+                collect_items(files, path, &node.children, state, &mut items, &mut content_spec);
                 state.groupdefs.insert(
                     id,
                     RawGroup {
                         background: attr_id(&attrs, "background"),
                         w: attr_u32(&attrs, "w"),
                         h: attr_u32(&attrs, "h"),
+                        content_spec,
                         items,
                     },
                 );
@@ -651,6 +763,7 @@ fn collect_items(
     children: &[xml::Node],
     state: &mut ParseState,
     out: &mut Vec<RawItem>,
+    content_spec: &mut Option<ContentSpec>,
 ) {
     for child in children {
         let attrs = attrs_map(child);
@@ -660,10 +773,19 @@ fn collect_items(
             {
                 parse_xml_file(files, &resolved, state);
             }
+        } else if child.name == "script" {
+            if attrs
+                .get("file")
+                .is_some_and(|f| f.to_ascii_lowercase().contains("standardframe"))
+                && let Some(param) = attrs.get("param")
+                && let Some(spec) = parse_content_spec(param)
+            {
+                *content_spec = Some(spec);
+            }
         } else if let Some(item) = parse_item(&child.name, &attrs) {
             out.push(item);
         } else {
-            collect_items(files, path, &child.children, state, out);
+            collect_items(files, path, &child.children, state, out, content_spec);
         }
     }
 }
@@ -696,25 +818,53 @@ fn parse_item(tag: &str, attrs: &HashMap<String, String>) -> Option<RawItem> {
     }
     let x = attr_i32(attrs, "x");
     let y = attr_i32(attrs, "y");
+    let geom = parse_rel_geom(attrs);
     match tag {
+        "wasabi:standardframe:status" => Some(RawItem::GroupRef {
+            id: "wasabi.standardframe.statusbar".into(),
+            x,
+            y,
+            geom,
+            visible: true,
+        }),
+        "wasabi:standardframe:nostatus" => Some(RawItem::GroupRef {
+            id: "wasabi.standardframe.nostatusbar".into(),
+            x,
+            y,
+            geom,
+            visible: true,
+        }),
         "group" => {
             let id = attr_id(attrs, "id")?;
             let visible = !attrs.get("visible").is_some_and(|v| v.trim() == "0");
-            Some(RawItem::GroupRef { id, x, y, visible })
+            Some(RawItem::GroupRef {
+                id,
+                x,
+                y,
+                geom,
+                visible,
+            })
         }
         "layer" => {
+            // Skip window cutout region masks (sysregion="-2") and LCD popup overlays.
+            if attrs.get("sysregion").is_some_and(|v| v.trim() == "-2") {
+                return None;
+            }
             let id = attr_id(attrs, "id").unwrap_or_default();
             if id.contains("popup") {
                 return None;
             }
             let image = attr_id(attrs, "image")?;
-            Some(RawItem::Node(WalNode::Layer {
-                x,
-                y,
-                w: attr_u32(attrs, "w"),
-                h: attr_u32(attrs, "h"),
-                image,
-            }))
+            Some(RawItem::Node(
+                WalNode::Layer {
+                    x,
+                    y,
+                    w: attr_u32(attrs, "w"),
+                    h: attr_u32(attrs, "h"),
+                    image,
+                },
+                geom,
+            ))
         }
         "animatedlayer" => {
             let image = attr_id(attrs, "image")?;
@@ -723,16 +873,19 @@ fn parse_item(tag: &str, attrs: &HashMap<String, String>) -> Option<RawItem> {
             let autoplay = attrs.get("autoplay").is_some_and(|v| v.trim() == "1");
             let speed_ms = attr_u32(attrs, "speed").unwrap_or(100).max(20);
             let id = attr_id(attrs, "id").unwrap_or_default();
-            Some(RawItem::Node(WalNode::AnimatedLayer {
-                x,
-                y,
-                w,
-                h,
-                image,
-                autoplay,
-                speed_ms,
-                id,
-            }))
+            Some(RawItem::Node(
+                WalNode::AnimatedLayer {
+                    x,
+                    y,
+                    w,
+                    h,
+                    image,
+                    autoplay,
+                    speed_ms,
+                    id,
+                },
+                geom,
+            ))
         }
         "button" | "togglebutton" => {
             let id = attr_id(attrs, "id").unwrap_or_default();
@@ -746,21 +899,24 @@ fn parse_item(tag: &str, attrs: &HashMap<String, String>) -> Option<RawItem> {
             let down_image = attr_id(attrs, "downimage");
             let active_image = attr_id(attrs, "activeimage");
             let tooltip = attrs.get("tooltip").cloned().unwrap_or_default();
-            Some(RawItem::Node(WalNode::Button {
-                id,
-                x,
-                y,
-                w: attr_u32(attrs, "w"),
-                h: attr_u32(attrs, "h"),
-                action,
-                param,
-                image,
-                hover_image,
-                down_image,
-                active_image,
-                tooltip,
-                toggle: tag == "togglebutton",
-            }))
+            Some(RawItem::Node(
+                WalNode::Button {
+                    id,
+                    x,
+                    y,
+                    w: attr_u32(attrs, "w"),
+                    h: attr_u32(attrs, "h"),
+                    action,
+                    param,
+                    image,
+                    hover_image,
+                    down_image,
+                    active_image,
+                    tooltip,
+                    toggle: tag == "togglebutton",
+                },
+                geom,
+            ))
         }
         "slider" => {
             let id = attr_id(attrs, "id").unwrap_or_default();
@@ -774,32 +930,44 @@ fn parse_item(tag: &str, attrs: &HashMap<String, String>) -> Option<RawItem> {
                 .get("orientation")
                 .is_some_and(|v| v.eq_ignore_ascii_case("vertical"))
                 || h > w * 2;
-            Some(RawItem::Node(WalNode::Slider {
-                id,
-                x,
-                y,
-                w,
-                h,
-                action,
-                thumb: attr_id(attrs, "thumb"),
-                hover_thumb: attr_id(attrs, "hoverthumb"),
-                down_thumb: attr_id(attrs, "downthumb"),
-                vertical,
-            }))
+            Some(RawItem::Node(
+                WalNode::Slider {
+                    id,
+                    x,
+                    y,
+                    w,
+                    h,
+                    action,
+                    thumb: attr_id(attrs, "thumb"),
+                    hover_thumb: attr_id(attrs, "hoverthumb"),
+                    down_thumb: attr_id(attrs, "downthumb"),
+                    vertical,
+                },
+                geom,
+            ))
         }
         "text" => {
             let display = attrs
                 .get("display")
                 .map(|s| s.trim().to_ascii_lowercase())
                 .unwrap_or_default();
+            let default_text = attrs
+                .get("default")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
             let id = attr_id(attrs, "id").unwrap_or_default();
             let w = attr_u32(attrs, "w").unwrap_or(0);
             let h = attr_u32(attrs, "h").unwrap_or(0);
-            if w == 0 || h == 0 {
+            if w == 0 && !geom.relatw {
+                return None;
+            }
+            if h == 0 && !geom.relath {
                 return None;
             }
             let effective_display = if !display.is_empty() {
                 display
+            } else if default_text.contains("componentname") || id.contains("titlebar") {
+                "componentname".into()
             } else if id.contains("bitrate") {
                 "songbitrate".into()
             } else if id.contains("freq") || id.contains("sample") {
@@ -826,47 +994,64 @@ fn parse_item(tag: &str, attrs: &HashMap<String, String>) -> Option<RawItem> {
                 _ => TextAlign::Left,
             };
             let ticker = attrs.get("ticker").is_some_and(|v| v.trim() == "1");
-            Some(RawItem::Node(WalNode::Text {
-                x,
-                y,
-                w,
-                h,
-                display: effective_display,
-                color,
-                font_size,
-                align,
-                ticker,
-            }))
+            Some(RawItem::Node(
+                WalNode::Text {
+                    x,
+                    y,
+                    w,
+                    h,
+                    display: effective_display,
+                    color,
+                    font_size,
+                    align,
+                    ticker,
+                },
+                geom,
+            ))
         }
         "vis" => {
             let w = attr_u32(attrs, "w").unwrap_or(72);
             let h = attr_u32(attrs, "h").unwrap_or(20);
             let band_color = parse_rgb(attrs.get("colorband1"), [0x1e, 0xd7, 0x60]);
             let peak_color = parse_rgb(attrs.get("colorbandpeak"), band_color);
-            Some(RawItem::Node(WalNode::Vis {
-                x,
-                y,
-                w,
-                h,
-                band_color,
-                peak_color,
-            }))
+            Some(RawItem::Node(
+                WalNode::Vis {
+                    x,
+                    y,
+                    w,
+                    h,
+                    band_color,
+                    peak_color,
+                },
+                geom,
+            ))
         }
         _ => None,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flatten_items(
     items: &[RawItem],
     ox: i32,
     oy: i32,
+    pw: i32,
+    ph: i32,
+    resolve_relative: bool,
     groupdefs: &HashMap<String, RawGroup>,
     stack: &mut HashSet<String>,
     out: &mut Vec<WalNode>,
+    content_rect: &mut Option<(i32, i32, u32, u32)>,
 ) {
     for item in items {
         match item {
-            RawItem::GroupRef { id, x, y, visible } => {
+            RawItem::GroupRef {
+                id,
+                x,
+                y,
+                geom,
+                visible,
+            } => {
                 if !*visible || !stack.insert(id.clone()) {
                     continue;
                 }
@@ -876,38 +1061,271 @@ fn flatten_items(
                     continue;
                 }
                 if let Some(group) = groupdefs.get(id) {
-                    let gx = ox + *x;
-                    let gy = oy + *y;
+                    let gx = ox + if resolve_relative && geom.relatx { pw + *x } else { *x };
+                    let gy = oy + if resolve_relative && geom.relaty { ph + *y } else { *y };
+                    let gw = if resolve_relative && geom.relatw {
+                        (pw + geom.raw_w.unwrap_or(0)).max(0)
+                    } else {
+                        geom.raw_w
+                            .filter(|&v| v > 0)
+                            .or_else(|| group.w.map(|v| v as i32))
+                            .unwrap_or(pw)
+                    };
+                    let gh = if resolve_relative && geom.relath {
+                        (ph + geom.raw_h.unwrap_or(0)).max(0)
+                    } else {
+                        geom.raw_h
+                            .filter(|&v| v > 0)
+                            .or_else(|| group.h.map(|v| v as i32))
+                            .unwrap_or(ph)
+                    };
+                    if resolve_relative
+                        && let Some(spec) = group.content_spec
+                        && gw > 0
+                        && gh > 0
+                    {
+                        let cx = gx + if spec.relatx { gw + spec.x } else { spec.x };
+                        let cy = gy + if spec.relaty { gh + spec.y } else { spec.y };
+                        let cw = if spec.relatw { gw + spec.w } else { spec.w }.max(0) as u32;
+                        let ch = if spec.relath { gh + spec.h } else { spec.h }.max(0) as u32;
+                        if cw > 24 && ch > 24 {
+                            *content_rect = Some((cx, cy, cw, ch));
+                        }
+                    }
                     if let Some(bg) = &group.background {
                         out.push(WalNode::Layer {
                             x: gx,
                             y: gy,
-                            w: group.w,
-                            h: group.h,
+                            w: if resolve_relative && gw > 0 {
+                                Some(gw as u32)
+                            } else {
+                                group.w
+                            },
+                            h: if resolve_relative && gh > 0 {
+                                Some(gh as u32)
+                            } else {
+                                group.h
+                            },
                             image: bg.clone(),
                         });
                     }
-                    flatten_items(&group.items, gx, gy, groupdefs, stack, out);
+                    flatten_items(
+                        &group.items,
+                        gx,
+                        gy,
+                        gw,
+                        gh,
+                        resolve_relative,
+                        groupdefs,
+                        stack,
+                        out,
+                        content_rect,
+                    );
                 }
                 stack.remove(id);
             }
-            RawItem::Node(node) => {
+            RawItem::Node(node, geom) => {
+                // Skip explicitly zero-sized non-relative layers (e.g. `cfg.bg` with h="0").
+                if resolve_relative
+                    && ((geom.raw_w == Some(0) && !geom.relatw)
+                        || (geom.raw_h == Some(0) && !geom.relath))
+                {
+                    continue;
+                }
                 let mut shifted = node.clone();
+                let dx = if resolve_relative && geom.relatx {
+                    ox + pw
+                } else {
+                    ox
+                };
+                let dy = if resolve_relative && geom.relaty {
+                    oy + ph
+                } else {
+                    oy
+                };
                 match &mut shifted {
-                    WalNode::Layer { x, y, .. }
-                    | WalNode::AnimatedLayer { x, y, .. }
-                    | WalNode::Button { x, y, .. }
+                    WalNode::Layer { x, y, w, h, .. } | WalNode::Button { x, y, w, h, .. } => {
+                        *x += dx;
+                        *y += dy;
+                        if resolve_relative && geom.relatw {
+                            let rw = (pw + geom.raw_w.unwrap_or(0)).clamp(0, (ox + pw - *x).max(0));
+                            *w = Some(rw as u32);
+                        }
+                        if resolve_relative && geom.relath {
+                            let rh = (ph + geom.raw_h.unwrap_or(0)).clamp(0, (oy + ph - *y).max(0));
+                            *h = Some(rh as u32);
+                        }
+                    }
+                    WalNode::Text { x, y, w, h, .. } => {
+                        *x += dx;
+                        *y += dy;
+                        if resolve_relative && geom.relatw {
+                            *w = (pw + geom.raw_w.unwrap_or(0)).max(0) as u32;
+                        }
+                        if resolve_relative && geom.relath {
+                            *h = (ph + geom.raw_h.unwrap_or(0)).max(0) as u32;
+                        }
+                    }
+                    WalNode::AnimatedLayer { x, y, .. }
                     | WalNode::Slider { x, y, .. }
-                    | WalNode::Text { x, y, .. }
                     | WalNode::Vis { x, y, .. } => {
-                        *x += ox;
-                        *y += oy;
+                        *x += dx;
+                        *y += dy;
                     }
                 }
                 out.push(shifted);
             }
         }
     }
+}
+
+fn build_playlist(
+    state: &ParseState,
+    bitmaps: &HashMap<String, Arc<Bitmap>>,
+    deck_width: u32,
+) -> Option<WalPlaylist> {
+    let pledit_layout = state
+        .layouts
+        .iter()
+        .find(|l| l.container_id == "pledit" && (l.id == "normal" || l.id == "plnormal"))
+        .or_else(|| {
+            state
+                .layouts
+                .iter()
+                .find(|l| l.container_id == "pledit" && !l.id.contains("shade"))
+        });
+
+    let frame_fallback_id = [
+        "wasabi.standardframe.statusbar",
+        "wasabi.standardframe.nostatusbar",
+        "wasabi.frame.layout",
+        "studio.standardframe",
+    ]
+    .into_iter()
+    .find(|id| state.groupdefs.contains_key(*id));
+
+    if pledit_layout.is_none() && frame_fallback_id.is_none() {
+        return None;
+    }
+
+    let pl_w = pledit_layout
+        .and_then(|l| l.min_w)
+        .unwrap_or(deck_width)
+        .max(deck_width)
+        .clamp(275, 1600);
+    let pl_h = pledit_layout
+        .and_then(|l| l.default_h.or(l.min_h))
+        .unwrap_or(230)
+        .clamp(192, 320);
+
+    let mut nodes = Vec::new();
+    let mut content_rect: Option<(i32, i32, u32, u32)> = None;
+    let mut stack = HashSet::new();
+
+    if let Some(layout) = pledit_layout {
+        flatten_items(
+            &layout.items,
+            0,
+            0,
+            pl_w as i32,
+            pl_h as i32,
+            true,
+            &state.groupdefs,
+            &mut stack,
+            &mut nodes,
+            &mut content_rect,
+        );
+    } else if let Some(frame_id) = frame_fallback_id {
+        let synthetic = [RawItem::GroupRef {
+            id: frame_id.to_string(),
+            x: 0,
+            y: 0,
+            geom: RelGeom {
+                relatx: false,
+                relaty: false,
+                relatw: true,
+                relath: true,
+                raw_w: Some(0),
+                raw_h: Some(0),
+            },
+            visible: true,
+        }];
+        flatten_items(
+            &synthetic,
+            0,
+            0,
+            pl_w as i32,
+            pl_h as i32,
+            true,
+            &state.groupdefs,
+            &mut stack,
+            &mut nodes,
+            &mut content_rect,
+        );
+    }
+
+    nodes.retain(|node| {
+        let (nx, ny, nw, nh) = node_bounds(node, bitmaps);
+        nw > 0 && nh > 0 && nx < pl_w as i32 && ny < pl_h as i32 && nx + nw as i32 > 0 && ny + nh as i32 > 0
+    });
+
+    if nodes.is_empty() {
+        return None;
+    }
+
+    let content = content_rect.unwrap_or((
+        16,
+        36,
+        pl_w.saturating_sub(32),
+        pl_h.saturating_sub(68),
+    ));
+
+    let bg = state
+        .colors
+        .get("wasabi.list.background")
+        .or_else(|| state.colors.get("pledit.background"))
+        .copied()
+        .unwrap_or([0, 0, 0]);
+    let text = state
+        .colors
+        .get("pledit.text")
+        .or_else(|| state.colors.get("wasabi.list.text"))
+        .or_else(|| state.colors.get("studio.list.text"))
+        .copied()
+        .unwrap_or([0x85, 0xc0, 0x62]);
+    let current = state
+        .colors
+        .get("pledit.text.current")
+        .or_else(|| state.colors.get("wasabi.list.text.current"))
+        .or_else(|| state.colors.get("wasabi.list.text.selected"))
+        .copied()
+        .unwrap_or([255, 255, 255]);
+    let selected_bg = state
+        .colors
+        .get("wasabi.list.text.selected.background")
+        .or_else(|| state.colors.get("studio.list.item.selected"))
+        .copied()
+        .unwrap_or([0x18, 0x30, 0x58]);
+    let selected_text = state
+        .colors
+        .get("wasabi.list.text.selected")
+        .or_else(|| state.colors.get("studio.list.item.selected.fg"))
+        .copied()
+        .unwrap_or(current);
+
+    Some(WalPlaylist {
+        width: pl_w,
+        height: pl_h,
+        nodes,
+        content,
+        colors: WalListColors {
+            bg,
+            text,
+            current,
+            selected_bg,
+            selected_text,
+        },
+    })
 }
 
 fn node_bounds(node: &WalNode, bitmaps: &HashMap<String, Arc<Bitmap>>) -> (i32, i32, u32, u32) {
