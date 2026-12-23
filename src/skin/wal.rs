@@ -703,6 +703,10 @@ fn parse_item(tag: &str, attrs: &HashMap<String, String>) -> Option<RawItem> {
             Some(RawItem::GroupRef { id, x, y, visible })
         }
         "layer" => {
+            let id = attr_id(attrs, "id").unwrap_or_default();
+            if id.contains("popup") {
+                return None;
+            }
             let image = attr_id(attrs, "image")?;
             Some(RawItem::Node(WalNode::Layer {
                 x,

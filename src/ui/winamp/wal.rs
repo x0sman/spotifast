@@ -59,8 +59,11 @@ fn texture_for(ctx: &egui::Context, skin_ptr: usize, id: &str, bmp: &Bitmap) -> 
 pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
     let ctx = ui.ctx().clone();
     let unit = unit(app, &ctx);
-    let size = vec2(wal.width as f32, wal.height as f32) * unit;
-    fit_view(&ctx, size);
+    let playlist_open = app.settings.playlist_open;
+    let playlist_h = if playlist_open { 220.0 * unit } else { 0.0 };
+    let deck_size = vec2(wal.width as f32, wal.height as f32) * unit;
+    let total_size = vec2(deck_size.x, deck_size.y + playlist_h);
+    fit_view(&ctx, total_size);
 
     let skin_ptr = Arc::as_ptr(wal) as usize;
     let now = app.now_playing();
@@ -78,7 +81,7 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
         .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
         .show(ui, |ui| {
             let origin = ui.max_rect().min;
-            let full_rect = Rect::from_min_size(origin, size);
+            let full_rect = Rect::from_min_size(origin, deck_size);
             let bg_response = ui.interact(
                 full_rect,
                 Id::unique(("wal-drag", skin_ptr)),
@@ -206,7 +209,15 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                         if resp.hovered() || resp.clicked() || resp.is_pointer_button_down_on() {
                             interacted = true;
                         }
-                        let is_active = button_active(action, id, playing, shuffle, repeat, *toggle);
+                        let is_active = button_active(
+                            action,
+                            id,
+                            playing,
+                            shuffle,
+                            repeat,
+                            playlist_open,
+                            *toggle,
+                        );
                         let chosen = if resp.is_pointer_button_down_on() {
                             down_image.as_ref().or(hover_image.as_ref()).or(image.as_ref())
                         } else if resp.hovered() {
@@ -438,6 +449,168 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
             fastframe_ui::Menu::new().show_context(&bg_response, |menu| {
                 options_menu(app, menu.ui(), unit);
             });
+
+            if playlist_open {
+                let pl_rect = Rect::from_min_size(
+                    pos2(origin.x, origin.y + deck_size.y),
+                    vec2(deck_size.x, playlist_h),
+                );
+                draw_playlist_drawer(app, ui, pl_rect, unit, now.as_ref());
+            }
+        });
+}
+
+fn draw_playlist_drawer(
+    app: &mut App,
+    ui: &mut Ui,
+    rect: Rect,
+    unit: f32,
+    now: Option<&NowPlaying>,
+) {
+    let painter = ui.painter();
+    let outer_radius = egui::CornerRadius::same(6);
+    // Metallic bezel + dark LCD interior matching the Pioneer car-stereo look.
+    painter.rect_filled(rect, outer_radius, Color32::from_rgb(0x9a, 0x9e, 0xa4));
+    let inner = rect.shrink(5.0 * unit);
+    painter.rect_filled(
+        inner,
+        egui::CornerRadius::same(4),
+        Color32::from_rgb(0x0b, 0x0d, 0x10),
+    );
+    painter.rect_stroke(
+        inner,
+        egui::CornerRadius::same(4),
+        egui::Stroke::new(1.0, Color32::from_rgb(0x3a, 0x42, 0x4d)),
+        egui::StrokeKind::Inside,
+    );
+
+    let header_h = 22.0 * unit;
+    let header_rect = Rect::from_min_size(inner.min, vec2(inner.width(), header_h));
+    painter.rect_filled(
+        header_rect,
+        egui::CornerRadius {
+            nw: 4,
+            ne: 4,
+            sw: 0,
+            se: 0,
+        },
+        Color32::from_rgb(0x18, 0x1c, 0x22),
+    );
+    painter.text(
+        pos2(header_rect.left() + 8.0 * unit, header_rect.center().y),
+        Align2::LEFT_CENTER,
+        "PLAYLIST",
+        FontId::proportional((10.5 * unit).clamp(9.0, 16.0)),
+        Color32::from_rgb(0x67, 0x9a, 0xc5),
+    );
+    let close_rect = Rect::from_min_size(
+        pos2(header_rect.right() - 22.0 * unit, header_rect.top()),
+        vec2(22.0 * unit, header_h),
+    );
+    let close_resp = ui.interact(close_rect, Id::unique("wal-pl-close"), Sense::click());
+    painter.text(
+        close_rect.center(),
+        Align2::CENTER_CENTER,
+        "×",
+        FontId::proportional((13.0 * unit).clamp(11.0, 18.0)),
+        if close_resp.hovered() {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(0xa0, 0xa8, 0xb4)
+        },
+    );
+    if close_resp.clicked() {
+        app.actions.push(Action::ToggleWinampPlaylist);
+    }
+
+    // Build track rows: currently playing + queued tracks.
+    let mut rows: Vec<(String, String, u32, Option<usize>)> = Vec::new();
+    let mut queue_uris: Vec<String> = Vec::new();
+    if let Some(now) = now {
+        let label = if now.subtitle.is_empty() {
+            now.title.clone()
+        } else {
+            format!("{} - {}", now.subtitle, now.title)
+        };
+        rows.push((label, now.uri.clone(), now.duration_ms, None));
+    }
+    if let Some(queue) = app.queue.get() {
+        for item in &queue.queue {
+            let uri = item.uri().to_string();
+            let q_idx = queue_uris.len();
+            queue_uris.push(uri.clone());
+            let artist = item.subtitle();
+            let label = if artist.is_empty() {
+                item.name().to_string()
+            } else {
+                format!("{artist} - {}", item.name())
+            };
+            rows.push((label, uri, item.duration_ms(), Some(q_idx)));
+        }
+    }
+
+    let list_rect = Rect::from_min_max(
+        pos2(inner.left() + 4.0 * unit, header_rect.bottom() + 2.0 * unit),
+        pos2(inner.right() - 4.0 * unit, inner.bottom() - 4.0 * unit),
+    );
+    let mut list_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(list_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    list_ui.set_clip_rect(list_rect);
+    let row_font = FontId::proportional((11.0 * unit).clamp(9.0, 16.0));
+    let row_h = 18.0 * unit;
+    egui::ScrollArea::vertical()
+        .id_salt("wal-playlist-scroll")
+        .auto_shrink([false, false])
+        .show(&mut list_ui, |ui| {
+            for (idx, (label, _uri, dur_ms, queued_idx)) in rows.iter().enumerate() {
+                let (row_rect, resp) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                let is_current = queued_idx.is_none();
+                if is_current {
+                    ui.painter()
+                        .rect_filled(row_rect, 2.0, Color32::from_rgb(0x12, 0x26, 0x4a));
+                } else if resp.hovered() {
+                    ui.painter()
+                        .rect_filled(row_rect, 2.0, Color32::from_rgb(0x1c, 0x24, 0x30));
+                }
+                let text_color = if is_current {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(0x85, 0xc0, 0x62)
+                };
+                let secs = dur_ms / 1000;
+                let dur_text = format!("{}:{:02}", secs / 60, secs % 60);
+                let time_w = 34.0 * unit;
+                let title_clip = Rect::from_min_max(
+                    row_rect.min,
+                    pos2(row_rect.right() - time_w, row_rect.bottom()),
+                );
+                ui.painter().with_clip_rect(title_clip).text(
+                    pos2(row_rect.left() + 4.0 * unit, row_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    format!("{}. {label}", idx + 1),
+                    row_font.clone(),
+                    text_color,
+                );
+                ui.painter().text(
+                    pos2(row_rect.right() - 4.0 * unit, row_rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    dur_text,
+                    row_font.clone(),
+                    text_color,
+                );
+                if (resp.double_clicked() || resp.clicked())
+                    && let Some(q_idx) = queued_idx
+                {
+                    app.actions.push(Action::PlayUris {
+                        uris: queue_uris.clone(),
+                        index: *q_idx as u32,
+                    });
+                }
+            }
         });
 }
 
@@ -447,12 +620,15 @@ fn button_active(
     playing: bool,
     shuffle: bool,
     repeat: RepeatMode,
+    playlist_open: bool,
     toggle: bool,
 ) -> bool {
     if action == "SHUFFLE" || id.contains("shuffle") {
         shuffle
     } else if action == "REPEAT" || id.contains("repeat") {
         repeat != RepeatMode::Off
+    } else if id == "pl" {
+        playlist_open
     } else if toggle && (action == "PLAY" || id == "play") {
         playing
     } else {
@@ -489,9 +665,11 @@ fn dispatch_button(
         "REPEAT" => app.actions.push(Action::CycleRepeat),
         "EJECT" | "CLOSE" => app.actions.push(Action::ToggleWinampWindow),
         "MINIMIZE" => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
-        "TOGGLE" if param.contains("pl") => app.actions.push(Action::ToggleWinampWindow),
+        "TOGGLE" if param.contains("pl") => app.actions.push(Action::ToggleWinampPlaylist),
         _ => {
-            if id == "play" {
+            if id == "pl" {
+                app.actions.push(Action::ToggleWinampPlaylist);
+            } else if id == "play" {
                 if !playing {
                     app.actions.push(Action::TogglePlay);
                 }
