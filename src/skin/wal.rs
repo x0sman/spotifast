@@ -297,6 +297,7 @@ impl Wal {
             layout.w.unwrap_or(0) as i32,
             layout.h.unwrap_or(0) as i32,
             false,
+            true,
             &state.groupdefs,
             &mut group_stack,
             &mut nodes,
@@ -1091,6 +1092,7 @@ fn flatten_items(
     pw: i32,
     ph: i32,
     resolve_relative: bool,
+    skip_eq_groups: bool,
     groupdefs: &HashMap<String, RawGroup>,
     stack: &mut HashSet<String>,
     out: &mut Vec<WalNode>,
@@ -1108,8 +1110,10 @@ fn flatten_items(
                 if !*visible || !stack.insert(id.clone()) {
                     continue;
                 }
-                // Skip tucked-away EQ drawers that sit behind the main deck.
-                if id.ends_with(".eq") || id == "eq" || id.contains("equalizer") {
+                // Skip tucked-away EQ drawers only when flattening the main deck.
+                if skip_eq_groups
+                    && (id.ends_with(".eq") || id == "eq" || id.contains("equalizer"))
+                {
                     stack.remove(id);
                     continue;
                 }
@@ -1169,6 +1173,7 @@ fn flatten_items(
                         gw,
                         gh,
                         resolve_relative,
+                        skip_eq_groups,
                         groupdefs,
                         stack,
                         out,
@@ -1278,6 +1283,7 @@ fn build_equalizer(
             layout.w.unwrap_or(width) as i32,
             layout.h.unwrap_or(height) as i32,
             false,
+            false,
             &state.groupdefs,
             &mut stack,
             &mut nodes,
@@ -1316,6 +1322,7 @@ fn build_equalizer(
             0,
             group.w.unwrap_or(width) as i32,
             group.h.unwrap_or(height) as i32,
+            false,
             false,
             &state.groupdefs,
             &mut stack,
@@ -1410,6 +1417,7 @@ fn build_playlist(
             pl_w as i32,
             pl_h as i32,
             true,
+            true,
             &state.groupdefs,
             &mut stack,
             &mut nodes,
@@ -1436,6 +1444,7 @@ fn build_playlist(
             0,
             pl_w as i32,
             pl_h as i32,
+            true,
             true,
             &state.groupdefs,
             &mut stack,

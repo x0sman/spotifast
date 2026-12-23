@@ -642,10 +642,12 @@ fn draw_skin_equalizer(
                     Id::unique(("wal-eq-slider", skin_ptr, index)),
                     Sense::click_and_drag(),
                 );
+                let is_pan = action == "PAN" || id.contains("balance");
                 let eq_target = eq_band_from_slider(action, param, id);
                 let value = match eq_target {
                     Some(None) => eq_fraction(settings.preamp_db),
                     Some(Some(b)) => eq_fraction(settings.bands_db[b]),
+                    None if is_pan => ((app.settings.balance + 1.0) * 0.5).clamp(0.0, 1.0),
                     None => 0.5,
                 };
                 let pointer_frac = resp.interact_pointer_pos().map(|pos| {
@@ -657,12 +659,16 @@ fn draw_skin_equalizer(
                 });
                 if (resp.clicked() || resp.dragged())
                     && let Some(frac) = pointer_frac
-                    && let Some(target) = eq_target
                 {
-                    let next_db = eq_decibels(frac);
-                    match target {
-                        None => app.actions.push(Action::SetEqPreamp(next_db)),
-                        Some(b) => app.actions.push(Action::SetEqBand(b, next_db)),
+                    if let Some(target) = eq_target {
+                        let next_db = eq_decibels(frac);
+                        match target {
+                            None => app.actions.push(Action::SetEqPreamp(next_db)),
+                            Some(b) => app.actions.push(Action::SetEqBand(b, next_db)),
+                        }
+                    } else if is_pan {
+                        app.actions
+                            .push(Action::SetBalance((frac * 2.0 - 1.0).clamp(-1.0, 1.0)));
                     }
                 }
                 if let Some(target) = eq_target {
