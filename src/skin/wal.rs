@@ -257,13 +257,40 @@ impl Wal {
         width = width.min(1600);
         height = height.min(1200);
 
-        // Drop off-screen helper controls (such as HiddenVolume at x=500, y=500).
+        // Drop off-screen helper controls (such as HiddenVolume at x=500, y=500)
+        // and static `<layer>` elements that duplicate an `<AnimatedLayer>` sprite strip
+        // (such as `volumeaniminfo` drawing all 4 rotary knob frames stacked vertically).
+        let animated_images: HashSet<String> = nodes
+            .iter()
+            .filter_map(|node| match node {
+                WalNode::AnimatedLayer { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+            .collect();
         nodes.retain(|node| {
+            if let WalNode::Layer { image, .. } = node
+                && animated_images.contains(image)
+            {
+                return false;
+            }
             let (nx, ny, nw, nh) = node_bounds(node, &bitmaps);
             nx < width as i32
                 && ny < height as i32
                 && nx + nw as i32 > 0
                 && ny + nh as i32 > 0
+        });
+
+        // Draw non-interactive background layers & animations first, then interactive
+        // buttons, sliders, visualizer, and text on top so opaque full-LCD animations
+        // never cover the song ticker, timer, seekbar, or spectrum bars.
+        nodes.sort_by_key(|node| match node {
+            WalNode::Layer { .. } => 0u8,
+            WalNode::AnimatedLayer { id, .. } if id.contains("volume") => 2u8,
+            WalNode::AnimatedLayer { .. } => 1u8,
+            WalNode::Button { .. } => 2u8,
+            WalNode::Slider { .. } => 3u8,
+            WalNode::Vis { .. } => 4u8,
+            WalNode::Text { .. } => 5u8,
         });
 
         let screenshot = state

@@ -539,8 +539,8 @@ fn format_display(
             let secs = duration_ms / 1000;
             format!("{:02}:{:02}", secs / 60, secs % 60)
         }
-        "songbitrate" => "320".into(),
-        "songsamplerate" => "44".into(),
+        "songbitrate" => "320 KBPS".into(),
+        "songsamplerate" => "44.1 KHZ".into(),
         _ => String::new(),
     }
 }
