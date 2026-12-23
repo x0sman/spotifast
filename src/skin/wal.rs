@@ -16,6 +16,10 @@ pub struct Wal {
     pub width: u32,
     pub height: u32,
     pub bitmaps: HashMap<String, Arc<Bitmap>>,
+    /// Bundled TrueType/OpenType fonts keyed by `<truetypefont id="...">`.
+    pub fonts: HashMap<String, Arc<[u8]>>,
+    /// Preferred bundled font ID for playlist/title text when none is specified.
+    pub default_font: Option<String>,
     pub nodes: Vec<WalNode>,
     pub equalizer: Option<WalEqualizer>,
     pub playlist: Option<WalPlaylist>,
@@ -112,6 +116,7 @@ pub enum WalNode {
         w: u32,
         h: u32,
         display: String,
+        font: Option<String>,
         color: [u8; 3],
         font_size: f32,
         align: TextAlign,
@@ -200,6 +205,7 @@ struct RawLayout {
 struct ParseState {
     screenshot: Option<String>,
     bitmap_defs: HashMap<String, BitmapDef>,
+    font_defs: HashMap<String, String>,
     colors: HashMap<String, [u8; 3]>,
     groupdefs: HashMap<String, RawGroup>,
     layouts: Vec<RawLayout>,
@@ -240,6 +246,8 @@ pub fn wanted(path: &str) -> bool {
         || lower.ends_with(".jpg")
         || lower.ends_with(".jpeg")
         || lower.ends_with(".gif")
+        || lower.ends_with(".ttf")
+        || lower.ends_with(".otf")
 }
 
 impl Wal {
@@ -373,6 +381,41 @@ impl Wal {
             .and_then(|path| lookup_file(&files, path))
             .and_then(|bytes| Bitmap::decode(bytes));
 
+        let mut loaded_font_files: HashMap<String, Arc<[u8]>> = HashMap::new();
+        let mut fonts: HashMap<String, Arc<[u8]>> = HashMap::new();
+        for (id, file) in &state.font_defs {
+            let key = normalize_path(file);
+            let bytes = if let Some(existing) = loaded_font_files.get(&key) {
+                Arc::clone(existing)
+            } else if let Some(raw) = lookup_file(&files, file) {
+                let arc: Arc<[u8]> = Arc::from(raw);
+                loaded_font_files.insert(key, Arc::clone(&arc));
+                arc
+            } else {
+                continue;
+            };
+            fonts.insert(id.clone(), bytes);
+        }
+        if fonts.is_empty()
+            && let Some((_, raw)) = files
+                .iter()
+                .find(|(k, _)| k.ends_with(".ttf") || k.ends_with(".otf"))
+        {
+            fonts.insert("default".into(), Arc::from(raw.as_slice()));
+        }
+        let default_font = [
+            "component.font",
+            "player.font",
+            "player.oel.font",
+            "player.font.pixel",
+            "player.font2",
+            "default",
+        ]
+        .into_iter()
+        .find(|id| fonts.contains_key(*id))
+        .map(str::to_string)
+        .or_else(|| fonts.keys().next().cloned());
+
         let equalizer = build_equalizer(&state, &bitmaps);
         let playlist = build_playlist(&state, &bitmaps, width);
 
@@ -380,6 +423,8 @@ impl Wal {
             width,
             height,
             bitmaps,
+            fonts,
+            default_font,
             nodes,
             equalizer,
             playlist,
@@ -722,6 +767,12 @@ fn walk_xml(
             register_bitmap(&attrs, state);
             return;
         }
+        "truetypefont" => {
+            if let (Some(id), Some(file)) = (attr_id(&attrs, "id"), attrs.get("file")) {
+                state.font_defs.insert(id, file.trim().to_string());
+            }
+            return;
+        }
         "color" => {
             if let Some(id) = attr_id(&attrs, "id")
                 && let Some(val) = attrs.get("value")
@@ -1055,6 +1106,7 @@ fn parse_item(tag: &str, attrs: &HashMap<String, String>) -> Option<RawItem> {
                     w,
                     h,
                     display: effective_display,
+                    font: attr_id(attrs, "font"),
                     color,
                     font_size,
                     align,

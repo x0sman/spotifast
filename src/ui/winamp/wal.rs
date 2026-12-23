@@ -43,6 +43,42 @@ fn fit_view(ctx: &egui::Context, wanted: egui::Vec2) {
     ctx.send_viewport_cmd(ViewportCommand::InnerSize(wanted));
 }
 
+fn font_id_for(
+    ctx: &egui::Context,
+    skin_ptr: usize,
+    wal: &Wal,
+    requested: Option<&str>,
+    size: f32,
+) -> FontId {
+    let resolved_id = requested
+        .filter(|id| wal.fonts.contains_key(*id))
+        .or(wal.default_font.as_deref());
+    let Some(font_id) = resolved_id else {
+        return FontId::proportional(size);
+    };
+    let Some(bytes) = wal.fonts.get(font_id) else {
+        return FontId::proportional(size);
+    };
+    let family_name = format!("wal-font-{skin_ptr}-{font_id}");
+    let cache_key = Id::unique(("wal-font-loaded", skin_ptr, font_id));
+    let loaded = ctx.data(|d| d.get_temp::<bool>(cache_key)).unwrap_or(false);
+    if !loaded {
+        let mut data = egui::FontData::from_owned(bytes.to_vec());
+        data.tweak.hinting = Some(true);
+        let family = egui::FontFamily::Name(Arc::from(family_name.as_str()));
+        ctx.add_font(egui::epaint::text::FontInsert::new(
+            &family_name,
+            data,
+            vec![egui::epaint::text::InsertFontFamily {
+                family,
+                priority: egui::epaint::text::FontPriority::Highest,
+            }],
+        ));
+        ctx.data_mut(|d| d.insert_temp(cache_key, true));
+    }
+    FontId::new(size, egui::FontFamily::Name(Arc::from(family_name)))
+}
+
 fn texture_for(ctx: &egui::Context, skin_ptr: usize, id: &str, bmp: &Bitmap) -> TextureHandle {
     let key = Id::unique(("wal-tex", skin_ptr, id));
     if let Some(handle) = ctx.data(|data| data.get_temp::<TextureHandle>(key)) {
@@ -374,6 +410,7 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                         w,
                         h,
                         display,
+                        font: skin_font,
                         color,
                         font_size,
                         align,
@@ -388,7 +425,13 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                             vec2(*w as f32, *h as f32) * unit,
                         );
                         let color = Color32::from_rgb(color[0], color[1], color[2]);
-                        let font = FontId::proportional((*font_size * 0.85 * unit).clamp(7.0, 28.0));
+                        let font = font_id_for(
+                            &ctx,
+                            skin_ptr,
+                            wal,
+                            skin_font.as_deref(),
+                            (*font_size * 0.85 * unit).clamp(7.0, 28.0),
+                        );
                         let painter = ui.painter().with_clip_rect(rect);
                         let galley = painter.layout_no_wrap(text.clone(), font.clone(), color);
                         if *ticker && galley.size().x > rect.width() {
@@ -894,7 +937,13 @@ fn draw_skin_playlist(
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     list_ui.set_clip_rect(list_rect);
-    let row_font = FontId::proportional((10.5 * unit).clamp(8.5, 16.0));
+    let row_font = font_id_for(
+        ctx,
+        skin_ptr,
+        wal,
+        None,
+        (10.5 * unit).clamp(8.5, 16.0),
+    );
     let row_h = 16.0 * unit;
     egui::ScrollArea::vertical()
         .id_salt(("wal-skin-playlist-scroll", skin_ptr))
@@ -1008,6 +1057,7 @@ fn draw_skin_playlist(
                 w,
                 h,
                 display,
+                font: skin_font,
                 color,
                 font_size,
                 align,
@@ -1023,7 +1073,13 @@ fn draw_skin_playlist(
                     vec2(*w as f32, *h as f32) * unit,
                 );
                 let color = Color32::from_rgb(color[0], color[1], color[2]);
-                let font = FontId::proportional((*font_size * 0.85 * unit).clamp(7.0, 24.0));
+                let font = font_id_for(
+                    ctx,
+                    skin_ptr,
+                    wal,
+                    skin_font.as_deref(),
+                    (*font_size * 0.85 * unit).clamp(7.0, 24.0),
+                );
                 let (pos, align2) = match align {
                     TextAlign::Left => (pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER),
                     TextAlign::Center => (rect.center(), Align2::CENTER_CENTER),
