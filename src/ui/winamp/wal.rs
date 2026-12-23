@@ -10,7 +10,7 @@ use egui::{
 
 use crate::app::{App, NowPlaying};
 use crate::eq::{self, EqSettings, RANGE_DB};
-use crate::model::Action;
+use crate::model::{Action, RowContext};
 use crate::player::RepeatMode;
 use crate::skin::Bitmap;
 use crate::skin::wal::{TextAlign, Wal, WalEqualizer, WalNode, WalPlaylist};
@@ -96,7 +96,11 @@ fn texture_for(ctx: &egui::Context, skin_ptr: usize, id: &str, bmp: &Bitmap) -> 
         [bmp.width as usize, bmp.height as usize],
         &bmp.rgba,
     );
-    let handle = ctx.load_texture(format!("wal-{skin_ptr}-{id}"), image, TextureOptions::NEAREST);
+    let handle = ctx.load_texture(
+        format!("wal-{skin_ptr}-{id}"),
+        image,
+        TextureOptions::NEAREST,
+    );
     ctx.data_mut(|data| data.insert_temp(key, handle.clone()));
     handle
 }
@@ -202,8 +206,10 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                                 );
                                 if resp.dragged() {
                                     interacted = true;
-                                    let delta = (-resp.drag_delta().y + resp.drag_delta().x) * 0.008;
-                                    let next = ((volume + delta).clamp(0.0, 1.0) * 100.0).round() as u8;
+                                    let delta =
+                                        (-resp.drag_delta().y + resp.drag_delta().x) * 0.008;
+                                    let next =
+                                        ((volume + delta).clamp(0.0, 1.0) * 100.0).round() as u8;
                                     if u16::from(next) != app.settings.volume {
                                         app.actions.push(Action::SetVolume(next));
                                     }
@@ -211,9 +217,9 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                                 let notches = wheel_notches(ui, &resp);
                                 if notches != 0 {
                                     interacted = true;
-                                    let next =
-                                        (app.settings.volume as i32 + notches * 5).clamp(0, 100)
-                                            as u8;
+                                    let next = (app.settings.volume as i32 + notches * 5)
+                                        .clamp(0, 100)
+                                        as u8;
                                     app.actions.push(Action::SetVolume(next));
                                 }
                                 ((volume * (frames.saturating_sub(1)) as f32).round() as u32)
@@ -232,11 +238,17 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                             let uv = if horizontal {
                                 let u0 = (frame * fw) as f32 / bmp.width as f32;
                                 let u1 = ((frame + 1) * fw) as f32 / bmp.width as f32;
-                                Rect::from_min_max(pos2(u0, 0.0), pos2(u1, fh as f32 / bmp.height as f32))
+                                Rect::from_min_max(
+                                    pos2(u0, 0.0),
+                                    pos2(u1, fh as f32 / bmp.height as f32),
+                                )
                             } else {
                                 let v0 = (frame * fh) as f32 / bmp.height as f32;
                                 let v1 = ((frame + 1) * fh) as f32 / bmp.height as f32;
-                                Rect::from_min_max(pos2(0.0, v0), pos2(fw as f32 / bmp.width as f32, v1))
+                                Rect::from_min_max(
+                                    pos2(0.0, v0),
+                                    pos2(fw as f32 / bmp.width as f32, v1),
+                                )
                             };
                             ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
                         }
@@ -283,7 +295,10 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                             *toggle,
                         );
                         let chosen = if resp.is_pointer_button_down_on() {
-                            down_image.as_ref().or(hover_image.as_ref()).or(image.as_ref())
+                            down_image
+                                .as_ref()
+                                .or(hover_image.as_ref())
+                                .or(image.as_ref())
                         } else if resp.hovered() {
                             hover_image.as_ref().or(image.as_ref())
                         } else if is_active {
@@ -316,14 +331,16 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                         w,
                         h,
                         action,
+                        param,
                         thumb,
                         hover_thumb,
                         down_thumb,
                         vertical,
-                        ..
                     } => {
+                        let settings: EqSettings = crate::app::eq_settings(&app.settings);
                         let thumb_bmp = thumb.as_ref().and_then(|k| wal.bitmaps.get(k));
-                        let (tw, th) = thumb_bmp.map_or((8.0, 8.0), |b| (b.width as f32, b.height as f32));
+                        let (tw, th) =
+                            thumb_bmp.map_or((8.0, 8.0), |b| (b.width as f32, b.height as f32));
                         let hit_w = (*w as f32).max(tw);
                         let hit_h = (*h as f32).max(th);
                         let rect = Rect::from_min_size(
@@ -337,6 +354,8 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                         }
                         let is_seek = action == "SEEK" || id.contains("seek");
                         let is_vol = action == "VOLUME" || id.contains("vol");
+                        let is_pan = action == "PAN" || id.contains("balance");
+                        let eq_target = eq_band_from_slider(action, param, id);
                         let value = if is_seek {
                             if duration_ms > 0 {
                                 (position_ms as f32 / duration_ms as f32).clamp(0.0, 1.0)
@@ -345,32 +364,62 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                             }
                         } else if is_vol {
                             volume
+                        } else if let Some(target) = eq_target {
+                            match target {
+                                None => eq_fraction(settings.preamp_db),
+                                Some(b) => eq_fraction(settings.bands_db[b]),
+                            }
+                        } else if is_pan {
+                            ((app.settings.balance + 1.0) * 0.5).clamp(0.0, 1.0)
                         } else {
                             0.5
                         };
                         let pointer_frac = resp.interact_pointer_pos().map(|pos| {
                             if *vertical {
-                                (1.0 - (pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0)
+                                (1.0 - (pos.y - rect.top()) / rect.height().max(1.0))
+                                    .clamp(0.0, 1.0)
                             } else {
                                 ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0)
                             }
                         });
-                        if (resp.clicked() || resp.drag_stopped() || (is_vol && resp.dragged()))
+                        let live_drag = is_vol || is_pan || eq_target.is_some();
+                        if (resp.clicked() || resp.drag_stopped() || (live_drag && resp.dragged()))
                             && let Some(frac) = pointer_frac
                         {
                             if is_seek && duration_ms > 0 {
                                 app.actions
                                     .push(Action::Seek((frac * duration_ms as f32).round() as u32));
                             } else if is_vol {
-                                app.actions.push(Action::SetVolume((frac * 100.0).round() as u8));
+                                app.actions
+                                    .push(Action::SetVolume((frac * 100.0).round() as u8));
+                            } else if let Some(target) = eq_target {
+                                let next_db = eq_decibels(frac);
+                                match target {
+                                    None => app.actions.push(Action::SetEqPreamp(next_db)),
+                                    Some(b) => app.actions.push(Action::SetEqBand(b, next_db)),
+                                }
+                            } else if is_pan {
+                                app.actions
+                                    .push(Action::SetBalance((frac * 2.0 - 1.0).clamp(-1.0, 1.0)));
                             }
                         }
-                        if is_vol {
-                            let notches = wheel_notches(ui, &resp);
-                            if notches != 0 {
+                        let notches = wheel_notches(ui, &resp);
+                        if notches != 0 {
+                            if is_vol {
                                 let next =
                                     (app.settings.volume as i32 + notches * 5).clamp(0, 100) as u8;
                                 app.actions.push(Action::SetVolume(next));
+                            } else if let Some(target) = eq_target {
+                                let cur_db = match target {
+                                    None => settings.preamp_db,
+                                    Some(b) => settings.bands_db[b],
+                                };
+                                let next_db =
+                                    (cur_db + notches as f32 * 1.5).clamp(-RANGE_DB, RANGE_DB);
+                                match target {
+                                    None => app.actions.push(Action::SetEqPreamp(next_db)),
+                                    Some(b) => app.actions.push(Action::SetEqBand(b, next_db)),
+                                }
                             }
                         }
                         let shown = if resp.dragged() {
@@ -379,7 +428,10 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                             value
                         };
                         let chosen = if resp.is_pointer_button_down_on() {
-                            down_thumb.as_ref().or(hover_thumb.as_ref()).or(thumb.as_ref())
+                            down_thumb
+                                .as_ref()
+                                .or(hover_thumb.as_ref())
+                                .or(thumb.as_ref())
                         } else if resp.hovered() {
                             hover_thumb.as_ref().or(thumb.as_ref())
                         } else {
@@ -446,22 +498,26 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                             None => text,
                         };
                         let painter = ui.painter().with_clip_rect(rect);
-                        let galley = painter.layout_no_wrap(text.clone(), font.clone(), color);
+                        let galley = crate::bidi::layout_line(&painter, text, font, color);
+                        let y_pos = rect.center().y - galley.size().y / 2.0;
                         if *ticker && galley.size().x > rect.width() {
                             let gap = 28.0 * unit;
                             let span = galley.size().x + gap;
                             let offset = ((time_s * 24.0 * unit as f64) % span as f64) as f32;
-                            let y_pos = rect.center().y - galley.size().y / 2.0;
-                            painter.galley(pos2(rect.left() - offset, y_pos), galley.clone(), color);
+                            painter.galley(
+                                pos2(rect.left() - offset, y_pos),
+                                galley.clone(),
+                                color,
+                            );
                             painter.galley(pos2(rect.left() - offset + span, y_pos), galley, color);
                             theme::repaint_after(&ctx, std::time::Duration::from_millis(50));
                         } else {
-                            let (pos, align2) = match align {
-                                TextAlign::Left => (pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER),
-                                TextAlign::Center => (rect.center(), Align2::CENTER_CENTER),
-                                TextAlign::Right => (pos2(rect.right(), rect.center().y), Align2::RIGHT_CENTER),
+                            let x_pos = match align {
+                                TextAlign::Left => rect.left(),
+                                TextAlign::Center => rect.center().x - galley.size().x / 2.0,
+                                TextAlign::Right => rect.right() - galley.size().x,
                             };
-                            painter.text(pos, align2, text, font, color);
+                            painter.galley(pos2(x_pos, y_pos), galley, color);
                         }
                     }
                     WalNode::EqBar { .. } => {}
@@ -488,12 +544,12 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                         let bars = app.winamp.analyser.step(&samples, Instant::now());
                         let band_c = Color32::from_rgb(band_color[0], band_color[1], band_color[2]);
                         let peak_c = Color32::from_rgb(peak_color[0], peak_color[1], peak_color[2]);
-                        let count = bars.len().min(vis::BARS).max(1);
+                        let count = bars.len().clamp(1, vis::BARS);
                         let step = rect.width() / count as f32;
                         let bar_w = (step - unit.max(1.0)).max(1.0);
                         for (i, bar) in bars.iter().take(count).enumerate() {
-                            let h_px =
-                                ((bar.height as f32 / 15.0).clamp(0.0, 1.0) * rect.height()).round();
+                            let h_px = ((bar.height as f32 / 15.0).clamp(0.0, 1.0) * rect.height())
+                                .round();
                             if h_px > 0.5 {
                                 let r = Rect::from_min_max(
                                     pos2(rect.left() + i as f32 * step, rect.bottom() - h_px),
@@ -537,7 +593,17 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
             if playlist_open {
                 let pl_origin = pos2(origin.x, origin.y + deck_size.y + eq_h);
                 if let Some(pl) = &wal.playlist {
-                    draw_skin_playlist(app, ui, &ctx, wal, pl, skin_ptr, pl_origin, unit, now.as_ref());
+                    draw_skin_playlist(
+                        app,
+                        ui,
+                        &ctx,
+                        wal,
+                        pl,
+                        skin_ptr,
+                        pl_origin,
+                        unit,
+                        now.as_ref(),
+                    );
                 } else {
                     let pl_rect = Rect::from_min_size(pl_origin, vec2(deck_size.x, pl_h));
                     draw_playlist_drawer(app, ui, pl_rect, unit, now.as_ref());
@@ -558,12 +624,11 @@ fn eq_band_from_slider(action: &str, param: &str, id: &str) -> Option<Option<usi
     if action == "EQ_PREAMP" || id == "preamp" || id == "eq0" {
         return Some(None);
     }
-    if action == "EQ_BAND" {
-        if let Ok(n) = param.trim().parse::<usize>()
-            && (1..=10).contains(&n)
-        {
-            return Some(Some(n - 1));
-        }
+    if action == "EQ_BAND"
+        && let Ok(n) = param.trim().parse::<usize>()
+        && (1..=10).contains(&n)
+    {
+        return Some(Some(n - 1));
     }
     if let Some(n) = id
         .strip_prefix("eq")
@@ -640,7 +705,8 @@ fn draw_skin_equalizer(
                     if (resp.clicked() || resp.dragged())
                         && let Some(pos) = resp.interact_pointer_pos()
                     {
-                        frac = (1.0 - (pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                        frac =
+                            (1.0 - (pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
                         let next_db = eq_decibels(frac);
                         match band {
                             None => app.actions.push(Action::SetEqPreamp(next_db)),
@@ -657,10 +723,8 @@ fn draw_skin_equalizer(
                     }
                     if frac > 0.01 {
                         let fill_h = (rect.height() * frac).max(1.0);
-                        let fill_rect = Rect::from_min_max(
-                            pos2(rect.left(), rect.bottom() - fill_h),
-                            rect.max,
-                        );
+                        let fill_rect =
+                            Rect::from_min_max(pos2(rect.left(), rect.bottom() - fill_h), rect.max);
                         let uv = Rect::from_min_max(pos2(0.0, 1.0 - frac), pos2(1.0, 1.0));
                         let tex = texture_for(ctx, skin_ptr, image, bmp);
                         let tint = if settings.on {
@@ -747,7 +811,10 @@ fn draw_skin_equalizer(
                     value
                 };
                 let chosen = if resp.is_pointer_button_down_on() {
-                    down_thumb.as_ref().or(hover_thumb.as_ref()).or(thumb.as_ref())
+                    down_thumb
+                        .as_ref()
+                        .or(hover_thumb.as_ref())
+                        .or(thumb.as_ref())
                 } else if resp.hovered() {
                     hover_thumb.as_ref().or(thumb.as_ref())
                 } else {
@@ -813,7 +880,10 @@ fn draw_skin_equalizer(
                     && param.to_ascii_lowercase().contains("preset"))
                     || id.contains("preset");
                 let chosen = if resp.is_pointer_button_down_on() {
-                    down_image.as_ref().or(hover_image.as_ref()).or(image.as_ref())
+                    down_image
+                        .as_ref()
+                        .or(hover_image.as_ref())
+                        .or(image.as_ref())
                 } else if resp.hovered() {
                     hover_image.as_ref().or(image.as_ref())
                 } else if is_eq_on && settings.on {
@@ -893,28 +963,25 @@ fn draw_skin_playlist(
     }
 
     // 2. Build track rows (currently playing + queued tracks).
-    let mut rows: Vec<(String, u32, Option<usize>)> = Vec::new();
-    let mut queue_uris: Vec<String> = Vec::new();
+    let mut rows: Vec<(String, String, u32, Option<usize>)> = Vec::new();
     if let Some(now) = now {
         let label = if now.subtitle.is_empty() {
             now.title.clone()
         } else {
             format!("{} - {}", now.subtitle, now.title)
         };
-        rows.push((label, now.duration_ms, None));
+        rows.push((label, now.uri.clone(), now.duration_ms, None));
     }
     if let Some(queue) = app.queue.get() {
-        for item in &queue.queue {
+        for (q_idx, item) in queue.queue.iter().enumerate() {
             let uri = item.uri().to_string();
-            let q_idx = queue_uris.len();
-            queue_uris.push(uri);
             let artist = item.subtitle();
             let label = if artist.is_empty() {
                 item.name().to_string()
             } else {
                 format!("{artist} - {}", item.name())
             };
-            rows.push((label, item.duration_ms(), Some(q_idx)));
+            rows.push((label, uri, item.duration_ms(), Some(q_idx)));
         }
     }
 
@@ -963,7 +1030,7 @@ fn draw_skin_playlist(
         .id_salt(("wal-skin-playlist-scroll", skin_ptr))
         .auto_shrink([false, false])
         .show(&mut list_ui, |ui| {
-            for (idx, (label, dur_ms, queued_idx)) in rows.iter().enumerate() {
+            for (idx, (label, uri, dur_ms, queued_idx)) in rows.iter().enumerate() {
                 let (row_rect, resp) =
                     ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
                 let is_current = queued_idx.is_none();
@@ -989,10 +1056,13 @@ fn draw_skin_playlist(
                     Some(wf) => wf.prepare_text(&row_text),
                     None => row_text,
                 };
-                ui.painter().with_clip_rect(title_clip).text(
-                    pos2(row_rect.left() + 3.0 * unit, row_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    row_text,
+                let title_painter = ui.painter().with_clip_rect(title_clip);
+                crate::bidi::paint_line(
+                    &title_painter,
+                    row_rect.left() + 3.0 * unit,
+                    title_clip.right() - 2.0 * unit,
+                    row_rect.center().y,
+                    &row_text,
                     row_font.clone(),
                     color,
                 );
@@ -1006,8 +1076,9 @@ fn draw_skin_playlist(
                 if (resp.double_clicked() || resp.clicked())
                     && let Some(q_idx) = queued_idx
                 {
-                    app.actions.push(Action::PlayUris {
-                        uris: queue_uris.clone(),
+                    app.actions.push(Action::PlayFromRow {
+                        context: RowContext::Queue,
+                        uri: uri.clone(),
                         index: *q_idx as u32,
                     });
                 }
@@ -1015,8 +1086,16 @@ fn draw_skin_playlist(
         });
 
     // 4. Draw the skin's own playlist buttons and title/info text on top of the frame.
-    let total_secs: u64 = rows.iter().map(|(_, dur, _)| u64::from(*dur) / 1000).sum();
-    let pe_info = format!("{} ITEMS  {:02}:{:02}", rows.len(), total_secs / 60, total_secs % 60);
+    let total_secs: u64 = rows
+        .iter()
+        .map(|(_, _, dur, _)| u64::from(*dur) / 1000)
+        .sum();
+    let pe_info = format!(
+        "{} ITEMS  {:02}:{:02}",
+        rows.len(),
+        total_secs / 60,
+        total_secs % 60
+    );
 
     for (index, node) in pl.nodes.iter().enumerate() {
         match node {
@@ -1046,7 +1125,10 @@ fn draw_skin_playlist(
                     Sense::click(),
                 );
                 let chosen = if resp.is_pointer_button_down_on() {
-                    down_image.as_ref().or(hover_image.as_ref()).or(image.as_ref())
+                    down_image
+                        .as_ref()
+                        .or(hover_image.as_ref())
+                        .or(image.as_ref())
                 } else if resp.hovered() {
                     hover_image.as_ref().or(image.as_ref())
                 } else {
@@ -1183,7 +1265,6 @@ fn draw_playlist_drawer(
 
     // Build track rows: currently playing + queued tracks.
     let mut rows: Vec<(String, String, u32, Option<usize>)> = Vec::new();
-    let mut queue_uris: Vec<String> = Vec::new();
     if let Some(now) = now {
         let label = if now.subtitle.is_empty() {
             now.title.clone()
@@ -1193,10 +1274,8 @@ fn draw_playlist_drawer(
         rows.push((label, now.uri.clone(), now.duration_ms, None));
     }
     if let Some(queue) = app.queue.get() {
-        for item in &queue.queue {
+        for (q_idx, item) in queue.queue.iter().enumerate() {
             let uri = item.uri().to_string();
-            let q_idx = queue_uris.len();
-            queue_uris.push(uri.clone());
             let artist = item.subtitle();
             let label = if artist.is_empty() {
                 item.name().to_string()
@@ -1223,7 +1302,7 @@ fn draw_playlist_drawer(
         .id_salt("wal-playlist-scroll")
         .auto_shrink([false, false])
         .show(&mut list_ui, |ui| {
-            for (idx, (label, _uri, dur_ms, queued_idx)) in rows.iter().enumerate() {
+            for (idx, (label, uri, dur_ms, queued_idx)) in rows.iter().enumerate() {
                 let (row_rect, resp) =
                     ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
                 let is_current = queued_idx.is_none();
@@ -1246,10 +1325,14 @@ fn draw_playlist_drawer(
                     row_rect.min,
                     pos2(row_rect.right() - time_w, row_rect.bottom()),
                 );
-                ui.painter().with_clip_rect(title_clip).text(
-                    pos2(row_rect.left() + 4.0 * unit, row_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    format!("{}. {label}", idx + 1),
+                let title_painter = ui.painter().with_clip_rect(title_clip);
+                let row_text = format!("{}. {label}", idx + 1);
+                crate::bidi::paint_line(
+                    &title_painter,
+                    row_rect.left() + 4.0 * unit,
+                    title_clip.right() - 2.0 * unit,
+                    row_rect.center().y,
+                    &row_text,
                     row_font.clone(),
                     text_color,
                 );
@@ -1263,8 +1346,9 @@ fn draw_playlist_drawer(
                 if (resp.double_clicked() || resp.clicked())
                     && let Some(q_idx) = queued_idx
                 {
-                    app.actions.push(Action::PlayUris {
-                        uris: queue_uris.clone(),
+                    app.actions.push(Action::PlayFromRow {
+                        context: RowContext::Queue,
+                        uri: uri.clone(),
                         index: *q_idx as u32,
                     });
                 }

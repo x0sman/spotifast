@@ -237,6 +237,9 @@ struct RawLayout {
     items: Vec<RawItem>,
 }
 
+/// Maximum `<include>` nesting depth to prevent stack exhaustion on crafted archives.
+const MAX_INCLUDE_DEPTH: usize = 16;
+
 #[derive(Default)]
 struct ParseState {
     screenshot: Option<String>,
@@ -246,6 +249,7 @@ struct ParseState {
     groupdefs: HashMap<String, RawGroup>,
     layouts: Vec<RawLayout>,
     visited: HashSet<String>,
+    include_stack: HashSet<String>,
 }
 
 /// Normalize an archive path to lowercase forward-slash form without leading `./` or `/`.
@@ -300,7 +304,7 @@ impl Wal {
         };
 
         let mut state = ParseState::default();
-        parse_xml_file(&files, &root_xml, &mut state);
+        parse_xml_file(&files, &root_xml, 0, &mut state);
 
         // Pick `<container id="main">` + `<layout id="normal">`, falling back gracefully.
         let layout = state
@@ -321,6 +325,20 @@ impl Wal {
             }
         }
 
+        // Determine initial layout dimensions before flattening so relative
+        // coordinates (`relatx`, `relaty`, `relatw`, `relath`) resolve on the main deck.
+        let (mut width, mut height) = (layout.w.unwrap_or(0), layout.h.unwrap_or(0));
+        if (width == 0 || height == 0)
+            && let Some(bg) = layout.background.as_ref().and_then(|id| bitmaps.get(id))
+        {
+            if width == 0 {
+                width = bg.width;
+            }
+            if height == 0 {
+                height = bg.height;
+            }
+        }
+
         // Flatten layout items in XML draw order.
         let mut nodes = Vec::new();
         if let Some(bg) = &layout.background {
@@ -338,9 +356,9 @@ impl Wal {
             &layout.items,
             0,
             0,
-            layout.w.unwrap_or(0) as i32,
-            layout.h.unwrap_or(0) as i32,
-            false,
+            width as i32,
+            height as i32,
+            width > 0 && height > 0,
             true,
             &state.groupdefs,
             &mut group_stack,
@@ -348,18 +366,6 @@ impl Wal {
             &mut ignored_content,
         );
 
-        // Determine layout dimensions.
-        let (mut width, mut height) = (layout.w.unwrap_or(0), layout.h.unwrap_or(0));
-        if (width == 0 || height == 0)
-            && let Some(bg) = layout.background.as_ref().and_then(|id| bitmaps.get(id))
-        {
-            if width == 0 {
-                width = bg.width;
-            }
-            if height == 0 {
-                height = bg.height;
-            }
-        }
         if width == 0 || height == 0 {
             for node in &nodes {
                 let (nx, ny, nw, nh) = node_bounds(node, &bitmaps);
@@ -392,10 +398,7 @@ impl Wal {
                 return false;
             }
             let (nx, ny, nw, nh) = node_bounds(node, &bitmaps);
-            nx < width as i32
-                && ny < height as i32
-                && nx + nw as i32 > 0
-                && ny + nh as i32 > 0
+            nx < width as i32 && ny < height as i32 && nx + nw as i32 > 0 && ny + nh as i32 > 0
         });
 
         // Draw non-interactive background layers & animations first, then interactive
@@ -415,7 +418,7 @@ impl Wal {
             .screenshot
             .as_deref()
             .and_then(|path| lookup_file(&files, path))
-            .and_then(|bytes| Bitmap::decode(bytes));
+            .and_then(Bitmap::decode);
 
         let mut loaded_font_files: HashMap<String, WalFont> = HashMap::new();
         let mut fonts: HashMap<String, WalFont> = HashMap::new();
@@ -437,7 +440,10 @@ impl Wal {
                 .iter()
                 .find(|(k, _)| k.ends_with(".ttf") || k.ends_with(".otf"))
         {
-            fonts.insert("default".into(), WalFont::from_bytes(Arc::from(raw.as_slice())));
+            fonts.insert(
+                "default".into(),
+                WalFont::from_bytes(Arc::from(raw.as_slice())),
+            );
         }
         let default_font = [
             "component.font",
@@ -500,9 +506,7 @@ impl Wal {
                     autoplay,
                     ..
                 } => {
-                    if *autoplay
-                        && let Some(bmp) = self.bitmaps.get(image)
-                    {
+                    if *autoplay && let Some(bmp) = self.bitmaps.get(image) {
                         let sw = (*w).min(bmp.width);
                         let sh = (*h).min(bmp.height);
                         blit(
@@ -575,7 +579,12 @@ impl Wal {
                 WalNode::Text { .. } | WalNode::Vis { .. } | WalNode::EqBar { .. } => {}
             }
         }
-        let solid = rgba.chunks_exact(4).filter(|px| px[3] > 16).count();
+        let solid = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 16)
+            .count();
         if solid * 50 >= (self.width * self.height) as usize {
             Some(Bitmap {
                 width: self.width,
@@ -627,7 +636,11 @@ fn lookup_file<'a>(files: &'a HashMap<String, Vec<u8>>, path: &str) -> Option<&'
         .map(|(_, v)| v.as_slice())
 }
 
-fn resolve_include(files: &HashMap<String, Vec<u8>>, current_file: &str, target: &str) -> Option<String> {
+fn resolve_include(
+    files: &HashMap<String, Vec<u8>>,
+    current_file: &str,
+    target: &str,
+) -> Option<String> {
     let target_norm = normalize_path(target);
     if let Some((dir, _)) = current_file.rsplit_once('/') {
         let rel = normalize_path(&format!("{dir}/{target}"));
@@ -696,9 +709,7 @@ fn attr_u32(attrs: &HashMap<String, String>, key: &str) -> Option<u32> {
 }
 
 fn attr_opt_i32(attrs: &HashMap<String, String>, key: &str) -> Option<i32> {
-    attrs
-        .get(key)
-        .and_then(|v| v.trim().parse::<i32>().ok())
+    attrs.get(key).and_then(|v| v.trim().parse::<i32>().ok())
 }
 
 fn attr_flag(attrs: &HashMap<String, String>, key: &str) -> bool {
@@ -758,8 +769,13 @@ fn parse_rgb(s: Option<&String>, default: [u8; 3]) -> [u8; 3] {
     }
 }
 
-fn parse_xml_file(files: &HashMap<String, Vec<u8>>, path: &str, state: &mut ParseState) {
-    if !state.visited.insert(path.to_string()) {
+fn parse_xml_file(
+    files: &HashMap<String, Vec<u8>>,
+    path: &str,
+    depth: usize,
+    state: &mut ParseState,
+) {
+    if depth >= MAX_INCLUDE_DEPTH || !state.visited.insert(path.to_string()) {
         return;
     }
     let Some(bytes) = files.get(path) else {
@@ -779,7 +795,7 @@ fn parse_xml_file(files: &HashMap<String, Vec<u8>>, path: &str, state: &mut Pars
         }
     }
     let root = xml::parse(&text);
-    walk_xml(files, path, &root, None, state);
+    walk_xml(files, path, &root, None, depth, state);
 }
 
 fn walk_xml(
@@ -787,6 +803,7 @@ fn walk_xml(
     path: &str,
     node: &xml::Node,
     container_id: Option<&str>,
+    depth: usize,
     state: &mut ParseState,
 ) {
     let attrs = attrs_map(node);
@@ -795,7 +812,7 @@ fn walk_xml(
             if let Some(file) = attrs.get("file")
                 && let Some(resolved) = resolve_include(files, path, file)
             {
-                parse_xml_file(files, &resolved, state);
+                parse_xml_file(files, &resolved, depth + 1, state);
             }
             return;
         }
@@ -813,21 +830,31 @@ fn walk_xml(
             if let Some(id) = attr_id(&attrs, "id")
                 && let Some(val) = attrs.get("value")
             {
-                state.colors.insert(id, parse_rgb(Some(val), [255, 255, 255]));
+                state
+                    .colors
+                    .insert(id, parse_rgb(Some(val), [255, 255, 255]));
             }
             return;
         }
         "container" => {
             let cid = attr_id(&attrs, "id");
             for child in &node.children {
-                walk_xml(files, path, child, cid.as_deref(), state);
+                walk_xml(files, path, child, cid.as_deref(), depth, state);
             }
             return;
         }
         "layout" => {
             let mut items = Vec::new();
             let mut ignored_spec = None;
-            collect_items(files, path, &node.children, state, &mut items, &mut ignored_spec);
+            collect_items(
+                files,
+                path,
+                &node.children,
+                depth,
+                state,
+                &mut items,
+                &mut ignored_spec,
+            );
             state.layouts.push(RawLayout {
                 id: attr_id(&attrs, "id").unwrap_or_else(|| "normal".into()),
                 container_id: container_id.unwrap_or_default().to_string(),
@@ -845,7 +872,15 @@ fn walk_xml(
             if let Some(id) = attr_id(&attrs, "id") {
                 let mut items = Vec::new();
                 let mut content_spec = None;
-                collect_items(files, path, &node.children, state, &mut items, &mut content_spec);
+                collect_items(
+                    files,
+                    path,
+                    &node.children,
+                    depth,
+                    state,
+                    &mut items,
+                    &mut content_spec,
+                );
                 state.groupdefs.insert(
                     id,
                     RawGroup {
@@ -862,39 +897,76 @@ fn walk_xml(
         _ => {}
     }
     for child in &node.children {
-        walk_xml(files, path, child, container_id, state);
+        walk_xml(files, path, child, container_id, depth, state);
     }
+}
+
+fn include_into_items(
+    files: &HashMap<String, Vec<u8>>,
+    path: &str,
+    depth: usize,
+    state: &mut ParseState,
+    out: &mut Vec<RawItem>,
+    content_spec: &mut Option<ContentSpec>,
+) {
+    if depth >= MAX_INCLUDE_DEPTH || !state.include_stack.insert(path.to_string()) {
+        return;
+    }
+    if let Some(bytes) = files.get(path) {
+        let text = String::from_utf8_lossy(bytes);
+        let root = xml::parse(&text);
+        collect_items(files, path, &root.children, depth, state, out, content_spec);
+    }
+    state.include_stack.remove(path);
 }
 
 fn collect_items(
     files: &HashMap<String, Vec<u8>>,
     path: &str,
     children: &[xml::Node],
+    depth: usize,
     state: &mut ParseState,
     out: &mut Vec<RawItem>,
     content_spec: &mut Option<ContentSpec>,
 ) {
     for child in children {
         let attrs = attrs_map(child);
-        if child.name == "include" {
-            if let Some(file) = attrs.get("file")
-                && let Some(resolved) = resolve_include(files, path, file)
-            {
-                parse_xml_file(files, &resolved, state);
+        match child.name.as_str() {
+            "include" => {
+                if let Some(file) = attrs.get("file")
+                    && let Some(resolved) = resolve_include(files, path, file)
+                {
+                    include_into_items(files, &resolved, depth + 1, state, out, content_spec);
+                }
             }
-        } else if child.name == "script" {
-            if attrs
-                .get("file")
-                .is_some_and(|f| f.to_ascii_lowercase().contains("standardframe"))
-                && let Some(param) = attrs.get("param")
-                && let Some(spec) = parse_content_spec(param)
-            {
-                *content_spec = Some(spec);
+            "bitmap" | "truetypefont" | "color" | "container" | "layout" | "groupdef" => {
+                walk_xml(files, path, child, None, depth, state);
             }
-        } else if let Some(item) = parse_item(&child.name, &attrs) {
-            out.push(item);
-        } else {
-            collect_items(files, path, &child.children, state, out, content_spec);
+            "script" => {
+                if attrs
+                    .get("file")
+                    .is_some_and(|f| f.to_ascii_lowercase().contains("standardframe"))
+                    && let Some(param) = attrs.get("param")
+                    && let Some(spec) = parse_content_spec(param)
+                {
+                    *content_spec = Some(spec);
+                }
+            }
+            _ => {
+                if let Some(item) = parse_item(&child.name, &attrs) {
+                    out.push(item);
+                } else {
+                    collect_items(
+                        files,
+                        path,
+                        &child.children,
+                        depth,
+                        state,
+                        out,
+                        content_spec,
+                    );
+                }
+            }
         }
     }
 }
@@ -1199,15 +1271,24 @@ fn flatten_items(
                     continue;
                 }
                 // Skip tucked-away EQ drawers only when flattening the main deck.
-                if skip_eq_groups
-                    && (id.ends_with(".eq") || id == "eq" || id.contains("equalizer"))
+                if skip_eq_groups && (id.ends_with(".eq") || id == "eq" || id.contains("equalizer"))
                 {
                     stack.remove(id);
                     continue;
                 }
                 if let Some(group) = groupdefs.get(id) {
-                    let gx = ox + if resolve_relative && geom.relatx { pw + *x } else { *x };
-                    let gy = oy + if resolve_relative && geom.relaty { ph + *y } else { *y };
+                    let gx = ox
+                        + if resolve_relative && geom.relatx {
+                            pw + *x
+                        } else {
+                            *x
+                        };
+                    let gy = oy
+                        + if resolve_relative && geom.relaty {
+                            ph + *y
+                        } else {
+                            *y
+                        };
                     let gw = if resolve_relative && geom.relatw {
                         (pw + geom.raw_w.unwrap_or(0)).max(0)
                     } else {
@@ -1290,7 +1371,9 @@ fn flatten_items(
                     oy
                 };
                 match &mut shifted {
-                    WalNode::Layer { x, y, w, h, .. } | WalNode::Button { x, y, w, h, .. } => {
+                    WalNode::Layer { x, y, w, h, .. }
+                    | WalNode::Button { x, y, w, h, .. }
+                    | WalNode::EqBar { x, y, w, h, .. } => {
                         *x += dx;
                         *y += dy;
                         if resolve_relative && geom.relatw {
@@ -1302,7 +1385,10 @@ fn flatten_items(
                             *h = Some(rh as u32);
                         }
                     }
-                    WalNode::Text { x, y, w, h, .. } => {
+                    WalNode::Text { x, y, w, h, .. }
+                    | WalNode::AnimatedLayer { x, y, w, h, .. }
+                    | WalNode::Slider { x, y, w, h, .. }
+                    | WalNode::Vis { x, y, w, h, .. } => {
                         *x += dx;
                         *y += dy;
                         if resolve_relative && geom.relatw {
@@ -1311,13 +1397,6 @@ fn flatten_items(
                         if resolve_relative && geom.relath {
                             *h = (ph + geom.raw_h.unwrap_or(0)).max(0) as u32;
                         }
-                    }
-                    WalNode::AnimatedLayer { x, y, .. }
-                    | WalNode::Slider { x, y, .. }
-                    | WalNode::EqBar { x, y, .. }
-                    | WalNode::Vis { x, y, .. } => {
-                        *x += dx;
-                        *y += dy;
                     }
                 }
                 out.push(shifted);
@@ -1364,13 +1443,15 @@ fn build_equalizer(
                 image: bg.clone(),
             });
         }
+        let init_w = layout.w.unwrap_or(width);
+        let init_h = layout.h.unwrap_or(height);
         flatten_items(
             &layout.items,
             0,
             0,
-            layout.w.unwrap_or(width) as i32,
-            layout.h.unwrap_or(height) as i32,
-            false,
+            init_w as i32,
+            init_h as i32,
+            init_w > 0 && init_h > 0,
             false,
             &state.groupdefs,
             &mut stack,
@@ -1404,13 +1485,15 @@ fn build_equalizer(
                 image: bg.clone(),
             });
         }
+        let init_w = group.w.unwrap_or(width);
+        let init_h = group.h.unwrap_or(height);
         flatten_items(
             &group.items,
             0,
             0,
-            group.w.unwrap_or(width) as i32,
-            group.h.unwrap_or(height) as i32,
-            false,
+            init_w as i32,
+            init_h as i32,
+            init_w > 0 && init_h > 0,
             false,
             &state.groupdefs,
             &mut stack,
@@ -1543,19 +1626,20 @@ fn build_playlist(
 
     nodes.retain(|node| {
         let (nx, ny, nw, nh) = node_bounds(node, bitmaps);
-        nw > 0 && nh > 0 && nx < pl_w as i32 && ny < pl_h as i32 && nx + nw as i32 > 0 && ny + nh as i32 > 0
+        nw > 0
+            && nh > 0
+            && nx < pl_w as i32
+            && ny < pl_h as i32
+            && nx + nw as i32 > 0
+            && ny + nh as i32 > 0
     });
 
     if nodes.is_empty() {
         return None;
     }
 
-    let content = content_rect.unwrap_or((
-        16,
-        36,
-        pl_w.saturating_sub(32),
-        pl_h.saturating_sub(68),
-    ));
+    let content =
+        content_rect.unwrap_or((16, 36, pl_w.saturating_sub(32), pl_h.saturating_sub(68)));
 
     let bg = state
         .colors
@@ -1607,19 +1691,34 @@ fn build_playlist(
 
 fn node_bounds(node: &WalNode, bitmaps: &HashMap<String, Arc<Bitmap>>) -> (i32, i32, u32, u32) {
     match node {
-        WalNode::Layer { x, y, w, h, image } | WalNode::EqBar { x, y, w, h, image, .. } => {
+        WalNode::Layer { x, y, w, h, image }
+        | WalNode::EqBar {
+            x, y, w, h, image, ..
+        } => {
             let bmp = bitmaps.get(image);
             let bw = w.unwrap_or_else(|| bmp.map_or(0, |b| b.width));
             let bh = h.unwrap_or_else(|| bmp.map_or(0, |b| b.height));
             (*x, *y, bw, bh)
         }
-        WalNode::AnimatedLayer { x, y, w, h, image, .. } => {
+        WalNode::AnimatedLayer {
+            x, y, w, h, image, ..
+        } => {
             let bmp = bitmaps.get(image);
-            let bw = if *w > 0 { *w } else { bmp.map_or(0, |b| b.width) };
-            let bh = if *h > 0 { *h } else { bmp.map_or(0, |b| b.height) };
+            let bw = if *w > 0 {
+                *w
+            } else {
+                bmp.map_or(0, |b| b.width)
+            };
+            let bh = if *h > 0 {
+                *h
+            } else {
+                bmp.map_or(0, |b| b.height)
+            };
             (*x, *y, bw, bh)
         }
-        WalNode::Button { x, y, w, h, image, .. } => {
+        WalNode::Button {
+            x, y, w, h, image, ..
+        } => {
             let bmp = image.as_ref().and_then(|id| bitmaps.get(id));
             let bw = w.unwrap_or_else(|| bmp.map_or(16, |b| b.width));
             let bh = h.unwrap_or_else(|| bmp.map_or(16, |b| b.height));
@@ -1825,15 +1924,192 @@ fn blit(
                 let da = dst[di + 3] as u32;
                 let inv = 255 - sa;
                 let out_a = sa + (da * inv) / 255;
-                if out_a > 0 {
+                if let Some(denom) = std::num::NonZeroU32::new(out_a) {
                     for c in 0..3 {
                         let s = src.rgba[si + c] as u32;
                         let d = dst[di + c] as u32;
-                        dst[di + c] = ((s * sa + d * da * inv / 255) / out_a) as u8;
+                        dst[di + c] = ((s * sa + d * da * inv / 255) / denom.get()) as u8;
                     }
                     dst[di + 3] = out_a as u8;
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_png(width: u32, height: u32) -> Vec<u8> {
+        let img =
+            image::RgbaImage::from_pixel(width, height, image::Rgba([0x20, 0x80, 0xc0, 0xff]));
+        let mut out = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut out);
+        img.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
+        out
+    }
+
+    #[test]
+    fn normalize_and_detect_modern_skin() {
+        assert_eq!(normalize_path(r".\xml\..\skin.xml"), "skin.xml");
+        assert!(is_modern_skin(["skin.xml", "player/bg.png"].into_iter()));
+        assert!(is_modern_skin(["MySkin/skin.xml"].into_iter()));
+        assert!(!is_modern_skin(["main.bmp", "pledit.txt"].into_iter()));
+    }
+
+    #[test]
+    fn parses_main_eq_playlist_and_filters_masks() {
+        let skin_xml = r#"
+<WinampAbstractionLayer version="1.3">
+  <include file="xml/elements.xml"/>
+  <include file="xml/player.xml"/>
+</WinampAbstractionLayer>
+"#;
+        let elements_xml = r#"
+<elements>
+  <bitmap id="player.bg" file="player/bg.png"/>
+  <bitmap id="player.knob" file="player/knob.png"/>
+  <bitmap id="player.popup" file="player/popup.png"/>
+  <bitmap id="eq.bg" file="eq/bg.png"/>
+  <bitmap id="eq.bar" file="eq/bar.png"/>
+  <bitmap id="pl.top" file="pl/top.png"/>
+  <bitmap id="pl.mask" file="pl/mask.png"/>
+  <color id="wasabi.list.background" value="10,12,14"/>
+  <color id="wasabi.list.text" value="133,192,98"/>
+  <color id="wasabi.list.text.current" value="103,154,197"/>
+</elements>
+"#;
+        let player_xml = r#"
+<groupdef id="player.normal.eq" background="eq.bg">
+  <layer id="eq0" x="10" y="10" image="eq.bar"/>
+  <layer id="eq1" x="24" y="10" image="eq.bar"/>
+</groupdef>
+<groupdef id="wasabi.frame.layout">
+  <layer id="top" x="0" y="0" w="0" relatw="1" image="pl.top"/>
+  <layer id="region.tl" x="0" y="0" image="pl.mask" sysregion="-2"/>
+  <text id="window.titlebar.title" x="10" y="4" w="-20" relatw="1" h="14" default=":componentname"/>
+</groupdef>
+<groupdef id="wasabi.standardframe.statusbar">
+  <group id="wasabi.frame.layout" x="0" y="0" w="0" h="0" relatw="1" relath="1"/>
+  <script file="scripts/standardframe.maki" param="12,24,-24,-40,0,0,1,1"/>
+</groupdef>
+<container id="main">
+  <layout id="normal" background="player.bg">
+    <group id="player.normal.eq" x="0" y="0"/>
+    <layer id="volumeaniminfo" x="10" y="10" image="player.knob"/>
+    <AnimatedLayer id="volumeanim" x="10" y="10" w="20" h="20" image="player.knob"/>
+    <layer id="popup" x="50" y="15" image="player.popup"/>
+    <text id="title" x="40" y="8" w="120" h="14" display="songname" color="133,192,98"/>
+  </layout>
+</container>
+"#;
+        let mut files = HashMap::new();
+        files.insert("skin.xml".into(), skin_xml.as_bytes().to_vec());
+        files.insert("xml/elements.xml".into(), elements_xml.as_bytes().to_vec());
+        files.insert("xml/player.xml".into(), player_xml.as_bytes().to_vec());
+        files.insert("player/bg.png".into(), tiny_png(300, 100));
+        files.insert("player/knob.png".into(), tiny_png(20, 80));
+        files.insert("player/popup.png".into(), tiny_png(40, 20));
+        files.insert("eq/bg.png".into(), tiny_png(280, 70));
+        files.insert("eq/bar.png".into(), tiny_png(8, 40));
+        files.insert("pl/top.png".into(), tiny_png(32, 20));
+        files.insert("pl/mask.png".into(), tiny_png(16, 16));
+
+        let wal = Wal::parse(&files).expect("wal should parse");
+        assert_eq!((wal.width, wal.height), (300, 100));
+        assert!(
+            !wal.nodes
+                .iter()
+                .any(|n| matches!(n, WalNode::Layer { image, .. } if image == "player.knob" || image == "player.popup"))
+        );
+        assert!(matches!(wal.nodes.last(), Some(WalNode::Text { .. })));
+
+        let eq = wal.equalizer.as_ref().expect("equalizer should be parsed");
+        assert_eq!((eq.width, eq.height), (280, 70));
+        assert!(
+            eq.nodes
+                .iter()
+                .any(|n| matches!(n, WalNode::EqBar { band: None, .. }))
+        );
+        assert!(
+            eq.nodes
+                .iter()
+                .any(|n| matches!(n, WalNode::EqBar { band: Some(0), .. }))
+        );
+
+        let pl = wal.playlist.as_ref().expect("playlist should be parsed");
+        assert_eq!(pl.width, 300);
+        assert_eq!(pl.content, (12, 24, 276, pl.height - 40));
+        assert_eq!(pl.colors.bg, [10, 12, 14]);
+        assert_eq!(pl.colors.text, [133, 192, 98]);
+        assert_eq!(pl.colors.current, [103, 154, 197]);
+        assert!(
+            !pl.nodes
+                .iter()
+                .any(|n| matches!(n, WalNode::Layer { image, .. } if image == "pl.mask"))
+        );
+    }
+
+    #[test]
+    fn folds_only_uncovered_accented_latin_letters() {
+        let mut covered = HashSet::new();
+        covered.insert('ö');
+        covered.insert('ü');
+        let font = WalFont {
+            bytes: Arc::from(&[][..]),
+            covered_latin: covered,
+        };
+        assert_eq!(font.prepare_text("Şarkı Gözü Çığ"), "Sarki Gözü Cig");
+        // Non-Latin scripts stay intact for Proportional fallback.
+        assert_eq!(font.prepare_text("東京"), "東京");
+    }
+
+    #[test]
+    fn collects_nested_layout_includes_resolves_relative_main_deck_and_caps_depth() {
+        let mut files = HashMap::new();
+        // Build a chain deeper than MAX_INCLUDE_DEPTH to verify we never overflow the stack.
+        let mut skin_xml = String::from(
+            r#"<WinampAbstractionLayer version="1.3">
+  <elements>
+    <bitmap id="bg" file="bg.png"/>
+    <bitmap id="btn" file="btn.png"/>
+  </elements>
+  <include file="chain_0.xml"/>
+  <container id="main">
+    <layout id="normal" background="bg">
+      <include file="controls.xml"/>
+    </layout>
+  </container>
+</WinampAbstractionLayer>"#,
+        );
+        files.insert("skin.xml".into(), skin_xml.split_off(0).into_bytes());
+        for i in 0..32 {
+            let next = format!(r#"<include file="chain_{}.xml"/>"#, i + 1);
+            files.insert(format!("chain_{i}.xml"), next.into_bytes());
+        }
+        files.insert(
+            "controls.xml".into(),
+            br#"<button id="close" action="CLOSE" x="-20" y="4" relatx="1" image="btn"/>
+<text id="title" x="10" y="4" w="-40" h="14" relatw="1" display="songname"/>"#
+                .to_vec(),
+        );
+        files.insert("bg.png".into(), tiny_png(300, 100));
+        files.insert("btn.png".into(), tiny_png(16, 16));
+
+        let wal = Wal::parse(&files).expect("wal should parse with deep include chain");
+        assert_eq!((wal.width, wal.height), (300, 100));
+        // Included button resolved `x="-20" relatx="1"` against 300 -> x = 280.
+        assert!(
+            wal.nodes
+                .iter()
+                .any(|n| matches!(n, WalNode::Button { id, x: 280, .. } if id == "close"))
+        );
+        // Included text resolved `w="-40" relatw="1"` against 300 -> w = 260.
+        assert!(
+            wal.nodes
+                .iter()
+                .any(|n| matches!(n, WalNode::Text { w: 260, .. }))
+        );
     }
 }
