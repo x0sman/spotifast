@@ -17,8 +17,17 @@ pub struct Wal {
     pub height: u32,
     pub bitmaps: HashMap<String, Arc<Bitmap>>,
     pub nodes: Vec<WalNode>,
+    pub equalizer: Option<WalEqualizer>,
     pub playlist: Option<WalPlaylist>,
     pub screenshot: Option<Bitmap>,
+}
+
+/// Skin-native Equalizer panel parsed from `<container id="egaliseur|eq|equalizer">`
+/// or a `<groupdef id="player.normal.eq|player.eq|eq">` drawer.
+pub struct WalEqualizer {
+    pub width: u32,
+    pub height: u32,
+    pub nodes: Vec<WalNode>,
 }
 
 /// Skin-native Playlist Editor window parsed from `<container id="pledit">`
@@ -82,10 +91,20 @@ pub enum WalNode {
         w: u32,
         h: u32,
         action: String,
+        param: String,
         thumb: Option<String>,
         hover_thumb: Option<String>,
         down_thumb: Option<String>,
         vertical: bool,
+    },
+    EqBar {
+        x: i32,
+        y: i32,
+        w: Option<u32>,
+        h: Option<u32>,
+        image: String,
+        /// `None` for preamp (`eq0`), `Some(0..10)` for the ten EQ bands (`eq1`..`eq10`).
+        band: Option<usize>,
     },
     Text {
         x: i32,
@@ -342,7 +361,7 @@ impl Wal {
             WalNode::AnimatedLayer { id, .. } if id.contains("volume") => 2u8,
             WalNode::AnimatedLayer { .. } => 1u8,
             WalNode::Button { .. } => 2u8,
-            WalNode::Slider { .. } => 3u8,
+            WalNode::Slider { .. } | WalNode::EqBar { .. } => 3u8,
             WalNode::Vis { .. } => 4u8,
             WalNode::Text { .. } => 5u8,
         });
@@ -353,6 +372,7 @@ impl Wal {
             .and_then(|path| lookup_file(&files, path))
             .and_then(|bytes| Bitmap::decode(bytes));
 
+        let equalizer = build_equalizer(&state, &bitmaps);
         let playlist = build_playlist(&state, &bitmaps, width);
 
         Some(Self {
@@ -360,6 +380,7 @@ impl Wal {
             height,
             bitmaps,
             nodes,
+            equalizer,
             playlist,
             screenshot,
         })
@@ -469,7 +490,7 @@ impl Wal {
                         );
                     }
                 }
-                WalNode::Text { .. } | WalNode::Vis { .. } => {}
+                WalNode::Text { .. } | WalNode::Vis { .. } | WalNode::EqBar { .. } => {}
             }
         }
         let solid = rgba.chunks_exact(4).filter(|px| px[3] > 16).count();
@@ -855,6 +876,36 @@ fn parse_item(tag: &str, attrs: &HashMap<String, String>) -> Option<RawItem> {
                 return None;
             }
             let image = attr_id(attrs, "image")?;
+            if id == "eq0" {
+                return Some(RawItem::Node(
+                    WalNode::EqBar {
+                        x,
+                        y,
+                        w: attr_u32(attrs, "w"),
+                        h: attr_u32(attrs, "h"),
+                        image,
+                        band: None,
+                    },
+                    geom,
+                ));
+            }
+            if let Some(n) = id
+                .strip_prefix("eq")
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| (1..=10).contains(&n))
+            {
+                return Some(RawItem::Node(
+                    WalNode::EqBar {
+                        x,
+                        y,
+                        w: attr_u32(attrs, "w"),
+                        h: attr_u32(attrs, "h"),
+                        image,
+                        band: Some(n - 1),
+                    },
+                    geom,
+                ));
+            }
             Some(RawItem::Node(
                 WalNode::Layer {
                     x,
@@ -924,6 +975,7 @@ fn parse_item(tag: &str, attrs: &HashMap<String, String>) -> Option<RawItem> {
                 .get("action")
                 .map(|s| s.trim().to_ascii_uppercase())
                 .unwrap_or_default();
+            let param = attrs.get("param").cloned().unwrap_or_default();
             let w = attr_u32(attrs, "w").unwrap_or(60);
             let h = attr_u32(attrs, "h").unwrap_or(12);
             let vertical = attrs
@@ -938,6 +990,7 @@ fn parse_item(tag: &str, attrs: &HashMap<String, String>) -> Option<RawItem> {
                     w,
                     h,
                     action,
+                    param,
                     thumb: attr_id(attrs, "thumb"),
                     hover_thumb: attr_id(attrs, "hoverthumb"),
                     down_thumb: attr_id(attrs, "downthumb"),
@@ -1168,6 +1221,7 @@ fn flatten_items(
                     }
                     WalNode::AnimatedLayer { x, y, .. }
                     | WalNode::Slider { x, y, .. }
+                    | WalNode::EqBar { x, y, .. }
                     | WalNode::Vis { x, y, .. } => {
                         *x += dx;
                         *y += dy;
@@ -1177,6 +1231,132 @@ fn flatten_items(
             }
         }
     }
+}
+
+fn build_equalizer(
+    state: &ParseState,
+    bitmaps: &HashMap<String, Arc<Bitmap>>,
+) -> Option<WalEqualizer> {
+    // 1. Prefer a dedicated EQ container layout (e.g. `<container id="egaliseur">` or `"equalizer"`).
+    let eq_layout = state
+        .layouts
+        .iter()
+        .find(|l| {
+            let c = l.container_id.as_str();
+            (c == "eq" || c == "equalizer" || c == "egaliseur") && l.id == "normal"
+        })
+        .or_else(|| {
+            state.layouts.iter().find(|l| {
+                let c = l.container_id.as_str();
+                (c == "eq" || c == "equalizer" || c == "egaliseur") && !l.id.contains("shade")
+            })
+        });
+
+    let mut nodes = Vec::new();
+    let mut ignored_content = None;
+    let mut stack = HashSet::new();
+    let (mut width, mut height) = (0u32, 0u32);
+
+    if let Some(layout) = eq_layout {
+        if let Some(bg) = &layout.background {
+            if let Some(bmp) = bitmaps.get(bg) {
+                width = bmp.width;
+                height = bmp.height;
+            }
+            nodes.push(WalNode::Layer {
+                x: 0,
+                y: 0,
+                w: layout.w,
+                h: layout.h,
+                image: bg.clone(),
+            });
+        }
+        flatten_items(
+            &layout.items,
+            0,
+            0,
+            layout.w.unwrap_or(width) as i32,
+            layout.h.unwrap_or(height) as i32,
+            false,
+            &state.groupdefs,
+            &mut stack,
+            &mut nodes,
+            &mut ignored_content,
+        );
+    } else {
+        // 2. Otherwise use a docked EQ drawer groupdef (e.g. `player.normal.eq`, `player.eq`).
+        let group_id = ["player.normal.eq", "player.eq", "equalizer", "eq"]
+            .into_iter()
+            .find(|id| state.groupdefs.contains_key(*id))
+            .map(str::to_string)
+            .or_else(|| {
+                state
+                    .groupdefs
+                    .keys()
+                    .find(|id| id.ends_with(".eq") && !id.contains("shade"))
+                    .cloned()
+            })?;
+        let group = state.groupdefs.get(&group_id)?;
+        if let Some(bg) = &group.background {
+            if let Some(bmp) = bitmaps.get(bg) {
+                width = bmp.width;
+                height = bmp.height;
+            }
+            nodes.push(WalNode::Layer {
+                x: 0,
+                y: 0,
+                w: group.w,
+                h: group.h,
+                image: bg.clone(),
+            });
+        }
+        flatten_items(
+            &group.items,
+            0,
+            0,
+            group.w.unwrap_or(width) as i32,
+            group.h.unwrap_or(height) as i32,
+            false,
+            &state.groupdefs,
+            &mut stack,
+            &mut nodes,
+            &mut ignored_content,
+        );
+    }
+
+    if width == 0 || height == 0 {
+        for node in &nodes {
+            let (nx, ny, nw, nh) = node_bounds(node, bitmaps);
+            if nx >= 0 && ny >= 0 && nx < 1600 && ny < 1200 {
+                width = width.max(nx as u32 + nw);
+                height = height.max(ny as u32 + nh);
+            }
+        }
+    }
+    if width == 0 || height == 0 {
+        return None;
+    }
+    width = width.min(1600);
+    height = height.min(600);
+
+    nodes.retain(|node| {
+        let (nx, ny, nw, nh) = node_bounds(node, bitmaps);
+        nw > 0
+            && nh > 0
+            && nx < width as i32
+            && ny < height as i32
+            && nx + nw as i32 > 0
+            && ny + nh as i32 > 0
+    });
+    if nodes.is_empty() {
+        return None;
+    }
+
+    Some(WalEqualizer {
+        width,
+        height,
+        nodes,
+    })
 }
 
 fn build_playlist(
@@ -1330,7 +1510,7 @@ fn build_playlist(
 
 fn node_bounds(node: &WalNode, bitmaps: &HashMap<String, Arc<Bitmap>>) -> (i32, i32, u32, u32) {
     match node {
-        WalNode::Layer { x, y, w, h, image } => {
+        WalNode::Layer { x, y, w, h, image } | WalNode::EqBar { x, y, w, h, image, .. } => {
             let bmp = bitmaps.get(image);
             let bw = w.unwrap_or_else(|| bmp.map_or(0, |b| b.width));
             let bh = h.unwrap_or_else(|| bmp.map_or(0, |b| b.height));
