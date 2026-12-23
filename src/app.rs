@@ -14670,6 +14670,10 @@ impl App {
                 self.settings.random_skin = random;
                 self.settings_dirty = true;
             }
+            Action::SetWinampSkinFont(use_skin_font) => {
+                self.settings.winamp_skin_font = use_skin_font;
+                self.settings_dirty = true;
+            }
             Action::InstallSkin(path) => {
                 self.winamp.install(path, &self.dirs.skins_dir(), ctx);
             }

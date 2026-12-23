@@ -1764,6 +1764,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let always_on_top = gettext(locale, "Always on top");
     let show_in_taskbar = gettext(locale, "Show the mini player in taskbar");
     let random_skin = gettext(locale, "Random skin");
+    let use_skin_font = gettext(locale, "Use skin font");
     let winamp_title = gettext(locale, "Winamp");
     let player_title = gettext(locale, "Windows Media Player");
     let names_of = |kind: SkinKind| {
@@ -1841,6 +1842,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             gettext(
                 locale,
                 "Winamp and Windows Media Player skins are both kept here.",
+            ),
+        ),
+        RowText::new(
+            use_skin_font.clone(),
+            gettext(
+                locale,
+                "Use each .wal skin's bundled font. Turn off to use the standard readable font instead.",
             ),
         ),
     ];
@@ -1927,6 +1935,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 .map(|at| choices[kept[at]].name.clone()),
                         ));
                     }
+                    ui.add_space(6.0);
+                    filtered_row(ui, &palette, &needle, &mini_player, &mini_rows[8], |ui| {
+                        let mut skin_font = app.settings.winamp_skin_font;
+                        if widgets::switch(ui, &palette, &use_skin_font, &mut skin_font).changed() {
+                            app.actions.push(Action::SetWinampSkinFont(skin_font));
+                        }
+                    });
                 });
             }
             if mini_rows[2].matches(&needle, &mini_player) {

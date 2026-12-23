@@ -1471,6 +1471,8 @@ pub enum Action {
     OpenLocalFilesFolder,
     /// Pick a different skin each time the mini player opens.
     SetRandomSkin(bool),
+    /// Toggle between a `.wal` skin's bundled font and the standard readable font.
+    SetWinampSkinFont(bool),
     /// Cycle bars, scope, and off.
     CycleVisualiser,
     /// A click on the player bar's empty space: spectrum, waveform, off.

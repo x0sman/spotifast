@@ -4337,3 +4337,9 @@ msgstr ""
 "ihtiyaç duyar ve bu bilgisayar ya da sanal makine bunu sağlamıyor. Grafik "
 "sürücüsünü yükleyin veya sanal makine için GPU hızlandırmayı açın. Daha "
 "fazlasını okumak için {url} açılsın mı?"
+
+msgid "Use skin font"
+msgstr "Tema yazı tipini kullan"
+
+msgid "Use each .wal skin's bundled font. Turn off to use the standard readable font instead."
+msgstr "Açıkken .wal temalarının kendi yazı tipi, kapalıyken okunaklı normal yazı tipi kullanılır."

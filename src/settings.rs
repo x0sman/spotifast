@@ -411,6 +411,8 @@ pub struct Settings {
     pub skin_scale: Option<u8>,
     /// The Winamp window stays above other windows.
     pub winamp_on_top: bool,
+    /// Use each `.wal` skin's bundled TrueType font instead of the standard readable UI font.
+    pub winamp_skin_font: bool,
     /// The mini player's visualiser: bars, scope, or off.
     pub vis: VisMode,
     /// The playlist window is open under the mini player.
@@ -566,6 +568,7 @@ impl Default for Settings {
             random_skin: false,
             skin_scale: None,
             winamp_on_top: false,
+            winamp_skin_font: true,
             vis: VisMode::default(),
             playlist_open: false,
             playlist_height: 174,

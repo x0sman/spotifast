@@ -47,9 +47,13 @@ fn font_id_for<'a>(
     ctx: &egui::Context,
     skin_ptr: usize,
     wal: &'a Wal,
+    use_skin_font: bool,
     requested: Option<&str>,
     size: f32,
 ) -> (FontId, Option<&'a crate::skin::wal::WalFont>) {
+    if !use_skin_font {
+        return (FontId::proportional(size), None);
+    }
     let resolved_id = requested
         .filter(|id| wal.fonts.contains_key(*id))
         .or(wal.default_font.as_deref());
@@ -433,6 +437,7 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                             &ctx,
                             skin_ptr,
                             wal,
+                            app.settings.winamp_skin_font,
                             skin_font.as_deref(),
                             (*font_size * 0.85 * unit).clamp(7.0, 28.0),
                         );
@@ -949,6 +954,7 @@ fn draw_skin_playlist(
         ctx,
         skin_ptr,
         wal,
+        app.settings.winamp_skin_font,
         None,
         (10.5 * unit).clamp(8.5, 16.0),
     );
@@ -1090,6 +1096,7 @@ fn draw_skin_playlist(
                     ctx,
                     skin_ptr,
                     wal,
+                    app.settings.winamp_skin_font,
                     skin_font.as_deref(),
                     (*font_size * 0.85 * unit).clamp(7.0, 24.0),
                 );
