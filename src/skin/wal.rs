@@ -47,18 +47,89 @@ impl WalFont {
     }
 }
 
+/// Per-group color adjustment inside a Winamp Modern `<gammaset>`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GammaAdjust {
+    pub r: i16,
+    pub g: i16,
+    pub b: i16,
+    pub gray: bool,
+    pub boost: bool,
+}
+
+impl GammaAdjust {
+    pub fn is_identity(self) -> bool {
+        self.r == 0 && self.g == 0 && self.b == 0 && !self.gray && !self.boost
+    }
+
+    pub fn apply_rgb(self, rgb: [u8; 3]) -> [u8; 3] {
+        let (mut rf, mut gf, mut bf) = (
+            f32::from(rgb[0]) / 255.0,
+            f32::from(rgb[1]) / 255.0,
+            f32::from(rgb[2]) / 255.0,
+        );
+        if self.gray {
+            let l = 0.299 * rf + 0.587 * gf + 0.114 * bf;
+            rf = l;
+            gf = l;
+            bf = l;
+        }
+        let shift = |c: f32, val: i16| -> u8 {
+            let v = (f32::from(val) / 4096.0).clamp(-1.0, 1.0);
+            let out = if self.boost {
+                (c + v).clamp(0.0, 1.0)
+            } else if v >= 0.0 {
+                c + (1.0 - c) * v
+            } else {
+                c * (1.0 + v)
+            };
+            (out * 255.0).round().clamp(0.0, 255.0) as u8
+        };
+        [shift(rf, self.r), shift(gf, self.g), shift(bf, self.b)]
+    }
+}
+
+/// A named Winamp Modern Color Theme (`<gammaset id="...">`).
+#[derive(Clone, Debug)]
+pub struct WalGammaSet {
+    pub name: String,
+    pub groups: HashMap<String, GammaAdjust>,
+}
+
+/// Compact Window Shade layout (`<layout id="shade">`) of a `.wal` skin.
+pub struct WalShade {
+    pub width: u32,
+    pub height: u32,
+    pub nodes: Vec<WalNode>,
+}
+
+struct PlaylistTemplate {
+    width: u32,
+    min_h: u32,
+    background: Option<String>,
+    items: Vec<RawItem>,
+    groupdefs: HashMap<String, RawGroup>,
+    colors: WalListColors,
+}
+
 /// A parsed Winamp Modern (`.wal`) skin ready for the mini player.
 pub struct Wal {
     pub width: u32,
     pub height: u32,
     pub bitmaps: HashMap<String, Arc<Bitmap>>,
+    /// Maps bitmap ID -> lowercase `gammagroup` name for Color Theme tinting.
+    pub bitmap_groups: HashMap<String, String>,
+    /// Color Themes defined via `<gammaset>` in the skin's XML.
+    pub gamma_sets: Vec<WalGammaSet>,
     /// Bundled TrueType/OpenType fonts keyed by `<truetypefont id="...">`.
     pub fonts: HashMap<String, WalFont>,
     /// Preferred bundled font ID for playlist/title text when none is specified.
     pub default_font: Option<String>,
     pub nodes: Vec<WalNode>,
+    pub shade: Option<WalShade>,
     pub equalizer: Option<WalEqualizer>,
     pub playlist: Option<WalPlaylist>,
+    playlist_template: Option<PlaylistTemplate>,
     pub screenshot: Option<Bitmap>,
 }
 
@@ -179,6 +250,7 @@ pub enum TextAlign {
 struct BitmapDef {
     file: String,
     crop: Option<(u32, u32, u32, u32)>,
+    gammagroup: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -246,6 +318,7 @@ struct ParseState {
     bitmap_defs: HashMap<String, BitmapDef>,
     font_defs: HashMap<String, String>,
     colors: HashMap<String, [u8; 3]>,
+    gamma_sets: Vec<WalGammaSet>,
     groupdefs: HashMap<String, RawGroup>,
     layouts: Vec<RawLayout>,
     visited: HashSet<String>,
@@ -319,9 +392,13 @@ impl Wal {
         // Decode referenced bitmaps on demand.
         let mut decoded_files: HashMap<String, Arc<Bitmap>> = HashMap::new();
         let mut bitmaps: HashMap<String, Arc<Bitmap>> = HashMap::new();
+        let mut bitmap_groups: HashMap<String, String> = HashMap::new();
         for (id, def) in &state.bitmap_defs {
             if let Some(bmp) = load_bitmap(&files, &mut decoded_files, def) {
                 bitmaps.insert(id.clone(), bmp);
+                if let Some(group) = &def.gammagroup {
+                    bitmap_groups.insert(id.clone(), group.clone());
+                }
             }
         }
 
@@ -458,20 +535,58 @@ impl Wal {
         .map(str::to_string)
         .or_else(|| fonts.keys().next().cloned());
 
+        let shade = build_shade(&state, &bitmaps);
         let equalizer = build_equalizer(&state, &bitmaps);
-        let playlist = build_playlist(&state, &bitmaps, width);
+        let (playlist, playlist_template) = build_playlist_with_template(&state, &bitmaps, width);
 
         Some(Self {
             width,
             height,
             bitmaps,
+            bitmap_groups,
+            gamma_sets: state.gamma_sets,
             fonts,
             default_font,
             nodes,
+            shade,
             equalizer,
             playlist,
+            playlist_template,
             screenshot,
         })
+    }
+
+    /// Returns a color-theme tinted copy of `bitmap_id` when `theme_idx` defines
+    /// a non-identity gamma adjustment for that bitmap's `gammagroup`.
+    pub fn tint_bitmap(&self, bitmap_id: &str, theme_idx: usize) -> Option<Bitmap> {
+        let set = self.gamma_sets.get(theme_idx)?;
+        let group = self.bitmap_groups.get(bitmap_id)?;
+        let adj = set.groups.get(group).copied()?;
+        if adj.is_identity() {
+            return None;
+        }
+        let src = self.bitmaps.get(bitmap_id)?;
+        let mut rgba = src.rgba.clone();
+        for px in rgba.chunks_exact_mut(4) {
+            if px[3] > 0 {
+                let tinted = adj.apply_rgb([px[0], px[1], px[2]]);
+                px[0] = tinted[0];
+                px[1] = tinted[1];
+                px[2] = tinted[2];
+            }
+        }
+        Some(Bitmap {
+            width: src.width,
+            height: src.height,
+            rgba,
+        })
+    }
+
+    /// Re-slices the skin-native playlist frame at an arbitrary height (in skin pixels).
+    pub fn playlist_at_height(&self, height: u32) -> Option<WalPlaylist> {
+        let tpl = self.playlist_template.as_ref()?;
+        let pl_h = height.clamp(tpl.min_h.clamp(140, 220), 560);
+        flatten_playlist_template(tpl, &self.bitmaps, pl_h)
     }
 
     /// Composites the normal layout into an RGBA preview bitmap for Settings cards.
@@ -836,6 +951,42 @@ fn walk_xml(
             }
             return;
         }
+        "gammaset" => {
+            if let Some(name) = attrs
+                .get("id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                let mut groups = HashMap::new();
+                for child in &node.children {
+                    if child.name == "gammagroup" {
+                        let cattrs = attrs_map(child);
+                        if let Some(gid) = attr_id(&cattrs, "id") {
+                            let vals: Vec<i16> = cattrs
+                                .get("value")
+                                .map(|s| {
+                                    s.split(',')
+                                        .filter_map(|p| p.trim().parse::<i16>().ok())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let adj = GammaAdjust {
+                                r: vals.first().copied().unwrap_or(0),
+                                g: vals.get(1).copied().unwrap_or(0),
+                                b: vals.get(2).copied().unwrap_or(0),
+                                gray: attr_flag(&cattrs, "gray"),
+                                boost: attr_flag(&cattrs, "boost"),
+                            };
+                            groups.insert(gid, adj);
+                        }
+                    }
+                }
+                if !state.gamma_sets.iter().any(|s| s.name == name) {
+                    state.gamma_sets.push(WalGammaSet { name, groups });
+                }
+            }
+            return;
+        }
         "container" => {
             let cid = attr_id(&attrs, "id");
             for child in &node.children {
@@ -984,11 +1135,13 @@ fn register_bitmap(attrs: &HashMap<String, String>, state: &mut ParseState) {
         )),
         _ => None,
     };
+    let gammagroup = attr_id(attrs, "gammagroup").or_else(|| attr_id(attrs, "gammagroups"));
     state.bitmap_defs.insert(
         id,
         BitmapDef {
             file: file.trim().to_string(),
             crop,
+            gammagroup,
         },
     );
 }
@@ -1405,6 +1558,111 @@ fn flatten_items(
     }
 }
 
+fn build_shade(state: &ParseState, bitmaps: &HashMap<String, Arc<Bitmap>>) -> Option<WalShade> {
+    let layout = state
+        .layouts
+        .iter()
+        .find(|l| l.container_id == "main" && l.id == "shade")
+        .or_else(|| {
+            state
+                .layouts
+                .iter()
+                .find(|l| l.container_id == "main" && l.id.contains("shade"))
+        })?;
+
+    let (mut width, mut height) = (layout.w.unwrap_or(0), layout.h.unwrap_or(0));
+    if (width == 0 || height == 0)
+        && let Some(bg) = layout.background.as_ref().and_then(|id| bitmaps.get(id))
+    {
+        if width == 0 {
+            width = bg.width;
+        }
+        if height == 0 {
+            height = bg.height;
+        }
+    }
+
+    let mut nodes = Vec::new();
+    if let Some(bg) = &layout.background {
+        nodes.push(WalNode::Layer {
+            x: 0,
+            y: 0,
+            w: layout.w,
+            h: layout.h,
+            image: bg.clone(),
+        });
+    }
+    let mut stack = HashSet::new();
+    let mut ignored_content = None;
+    flatten_items(
+        &layout.items,
+        0,
+        0,
+        width as i32,
+        height as i32,
+        width > 0 && height > 0,
+        true,
+        &state.groupdefs,
+        &mut stack,
+        &mut nodes,
+        &mut ignored_content,
+    );
+
+    if width == 0 || height == 0 {
+        for node in &nodes {
+            let (nx, ny, nw, nh) = node_bounds(node, bitmaps);
+            if nx >= 0 && ny >= 0 && nx < 1600 && ny < 400 {
+                width = width.max(nx as u32 + nw);
+                height = height.max(ny as u32 + nh);
+            }
+        }
+    }
+    if width == 0 || height == 0 {
+        return None;
+    }
+    width = width.min(1600);
+    height = height.min(200);
+
+    let animated_images: HashSet<String> = nodes
+        .iter()
+        .filter_map(|node| match node {
+            WalNode::AnimatedLayer { image, .. } => Some(image.clone()),
+            _ => None,
+        })
+        .collect();
+    nodes.retain(|node| {
+        if let WalNode::Layer { image, .. } = node
+            && animated_images.contains(image)
+        {
+            return false;
+        }
+        let (nx, ny, nw, nh) = node_bounds(node, bitmaps);
+        nw > 0
+            && nh > 0
+            && nx < width as i32
+            && ny < height as i32
+            && nx + nw as i32 > 0
+            && ny + nh as i32 > 0
+    });
+    if nodes.is_empty() {
+        return None;
+    }
+    nodes.sort_by_key(|node| match node {
+        WalNode::Layer { .. } => 0u8,
+        WalNode::AnimatedLayer { id, .. } if id.contains("volume") => 2u8,
+        WalNode::AnimatedLayer { .. } => 1u8,
+        WalNode::Button { .. } => 2u8,
+        WalNode::Slider { .. } | WalNode::EqBar { .. } => 3u8,
+        WalNode::Vis { .. } => 4u8,
+        WalNode::Text { .. } => 5u8,
+    });
+    Some(WalShade {
+        width,
+        height,
+        nodes,
+    })
+}
+
 fn build_equalizer(
     state: &ParseState,
     bitmaps: &HashMap<String, Arc<Bitmap>>,
@@ -1537,11 +1795,69 @@ fn build_equalizer(
     })
 }
 
-fn build_playlist(
+fn flatten_playlist_template(
+    tpl: &PlaylistTemplate,
+    bitmaps: &HashMap<String, Arc<Bitmap>>,
+    pl_h: u32,
+) -> Option<WalPlaylist> {
+    let pl_w = tpl.width;
+    let mut nodes = Vec::new();
+    let mut content_rect: Option<(i32, i32, u32, u32)> = None;
+    let mut stack = HashSet::new();
+
+    if let Some(bg) = &tpl.background {
+        nodes.push(WalNode::Layer {
+            x: 0,
+            y: 0,
+            w: Some(pl_w),
+            h: Some(pl_h),
+            image: bg.clone(),
+        });
+    }
+    flatten_items(
+        &tpl.items,
+        0,
+        0,
+        pl_w as i32,
+        pl_h as i32,
+        true,
+        true,
+        &tpl.groupdefs,
+        &mut stack,
+        &mut nodes,
+        &mut content_rect,
+    );
+
+    nodes.retain(|node| {
+        let (nx, ny, nw, nh) = node_bounds(node, bitmaps);
+        nw > 0
+            && nh > 0
+            && nx < pl_w as i32
+            && ny < pl_h as i32
+            && nx + nw as i32 > 0
+            && ny + nh as i32 > 0
+    });
+
+    if nodes.is_empty() {
+        return None;
+    }
+
+    let content = content_rect.unwrap_or((16, 36, pl_w.saturating_sub(32), pl_h.saturating_sub(68)));
+
+    Some(WalPlaylist {
+        width: pl_w,
+        height: pl_h,
+        nodes,
+        content,
+        colors: tpl.colors,
+    })
+}
+
+fn build_playlist_with_template(
     state: &ParseState,
     bitmaps: &HashMap<String, Arc<Bitmap>>,
     deck_width: u32,
-) -> Option<WalPlaylist> {
+) -> (Option<WalPlaylist>, Option<PlaylistTemplate>) {
     let pledit_layout = state
         .layouts
         .iter()
@@ -1563,7 +1879,7 @@ fn build_playlist(
     .find(|id| state.groupdefs.contains_key(*id));
 
     if pledit_layout.is_none() && frame_fallback_id.is_none() {
-        return None;
+        return (None, None);
     }
 
     let pl_w = pledit_layout
@@ -1571,75 +1887,35 @@ fn build_playlist(
         .unwrap_or(deck_width)
         .max(deck_width)
         .clamp(275, 1600);
-    let pl_h = pledit_layout
+    let min_h = pledit_layout.and_then(|l| l.min_h).unwrap_or(160);
+    let default_h = pledit_layout
         .and_then(|l| l.default_h.or(l.min_h))
         .unwrap_or(230)
         .clamp(192, 320);
 
-    let mut nodes = Vec::new();
-    let mut content_rect: Option<(i32, i32, u32, u32)> = None;
-    let mut stack = HashSet::new();
-
-    if let Some(layout) = pledit_layout {
-        flatten_items(
-            &layout.items,
-            0,
-            0,
-            pl_w as i32,
-            pl_h as i32,
-            true,
-            true,
-            &state.groupdefs,
-            &mut stack,
-            &mut nodes,
-            &mut content_rect,
-        );
+    let (background, items) = if let Some(layout) = pledit_layout {
+        (layout.background.clone(), layout.items.clone())
     } else if let Some(frame_id) = frame_fallback_id {
-        let synthetic = [RawItem::GroupRef {
-            id: frame_id.to_string(),
-            x: 0,
-            y: 0,
-            geom: RelGeom {
-                relatx: false,
-                relaty: false,
-                relatw: true,
-                relath: true,
-                raw_w: Some(0),
-                raw_h: Some(0),
-            },
-            visible: true,
-        }];
-        flatten_items(
-            &synthetic,
-            0,
-            0,
-            pl_w as i32,
-            pl_h as i32,
-            true,
-            true,
-            &state.groupdefs,
-            &mut stack,
-            &mut nodes,
-            &mut content_rect,
-        );
-    }
-
-    nodes.retain(|node| {
-        let (nx, ny, nw, nh) = node_bounds(node, bitmaps);
-        nw > 0
-            && nh > 0
-            && nx < pl_w as i32
-            && ny < pl_h as i32
-            && nx + nw as i32 > 0
-            && ny + nh as i32 > 0
-    });
-
-    if nodes.is_empty() {
-        return None;
-    }
-
-    let content =
-        content_rect.unwrap_or((16, 36, pl_w.saturating_sub(32), pl_h.saturating_sub(68)));
+        (
+            None,
+            vec![RawItem::GroupRef {
+                id: frame_id.to_string(),
+                x: 0,
+                y: 0,
+                geom: RelGeom {
+                    relatx: false,
+                    relaty: false,
+                    relatw: true,
+                    relath: true,
+                    raw_w: Some(0),
+                    raw_h: Some(0),
+                },
+                visible: true,
+            }],
+        )
+    } else {
+        return (None, None);
+    };
 
     let bg = state
         .colors
@@ -1674,11 +1950,12 @@ fn build_playlist(
         .copied()
         .unwrap_or(current);
 
-    Some(WalPlaylist {
+    let template = PlaylistTemplate {
         width: pl_w,
-        height: pl_h,
-        nodes,
-        content,
+        min_h,
+        background,
+        items,
+        groupdefs: state.groupdefs.clone(),
         colors: WalListColors {
             bg,
             text,
@@ -1686,7 +1963,9 @@ fn build_playlist(
             selected_bg,
             selected_text,
         },
-    })
+    };
+    let initial = flatten_playlist_template(&template, bitmaps, default_h);
+    (initial, Some(template))
 }
 
 fn node_bounds(node: &WalNode, bitmaps: &HashMap<String, Arc<Bitmap>>) -> (i32, i32, u32, u32) {

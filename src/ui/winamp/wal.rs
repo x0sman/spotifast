@@ -87,17 +87,41 @@ fn font_id_for<'a>(
     )
 }
 
-fn texture_for(ctx: &egui::Context, skin_ptr: usize, id: &str, bmp: &Bitmap) -> TextureHandle {
-    let key = Id::unique(("wal-tex", skin_ptr, id));
+fn texture_for_themed(
+    ctx: &egui::Context,
+    wal: &Wal,
+    skin_ptr: usize,
+    theme_idx: usize,
+    id: &str,
+    bmp: &Bitmap,
+) -> TextureHandle {
+    let effective_theme = if theme_idx > 0
+        && wal
+            .gamma_sets
+            .get(theme_idx)
+            .and_then(|s| wal.bitmap_groups.get(id).and_then(|g| s.groups.get(g)))
+            .is_some_and(|adj| !adj.is_identity())
+    {
+        theme_idx
+    } else {
+        0
+    };
+    let key = Id::unique(("wal-tex", skin_ptr, effective_theme, id));
     if let Some(handle) = ctx.data(|data| data.get_temp::<TextureHandle>(key)) {
         return handle;
     }
+    let tinted = if effective_theme > 0 {
+        wal.tint_bitmap(id, effective_theme)
+    } else {
+        None
+    };
+    let src = tinted.as_ref().unwrap_or(bmp);
     let image = egui::ColorImage::from_rgba_unmultiplied(
-        [bmp.width as usize, bmp.height as usize],
-        &bmp.rgba,
+        [src.width as usize, src.height as usize],
+        &src.rgba,
     );
     let handle = ctx.load_texture(
-        format!("wal-{skin_ptr}-{id}"),
+        format!("wal-{skin_ptr}-{effective_theme}-{id}"),
         image,
         TextureOptions::NEAREST,
     );
@@ -105,33 +129,153 @@ fn texture_for(ctx: &egui::Context, skin_ptr: usize, id: &str, bmp: &Bitmap) -> 
     handle
 }
 
+fn step_drawer_anim(ctx: &egui::Context, key: Id, open: bool, dt: f32) -> f32 {
+    let target = if open { 1.0_f32 } else { 0.0_f32 };
+    let current = ctx.data(|d| d.get_temp::<f32>(key)).unwrap_or(target);
+    let speed = 1.0 / 0.18;
+    let next = if (target - current).abs() <= 0.005 {
+        target
+    } else {
+        ctx.request_repaint();
+        if target > current {
+            (current + dt * speed).min(1.0)
+        } else {
+            (current - dt * speed).max(0.0)
+        }
+    };
+    ctx.data_mut(|d| d.insert_temp(key, next));
+    1.0 - (1.0 - next).powi(3)
+}
+
+fn playlist_for_height(
+    ctx: &egui::Context,
+    wal: &Wal,
+    skin_ptr: usize,
+    height: u32,
+) -> Option<Arc<WalPlaylist>> {
+    let key = Id::unique(("wal-pl-layout", skin_ptr));
+    if let Some((cached_h, cached)) = ctx.data(|d| d.get_temp::<(u32, Arc<WalPlaylist>)>(key))
+        && cached_h == height
+    {
+        return Some(cached);
+    }
+    let built = wal.playlist_at_height(height).map(Arc::new)?;
+    ctx.data_mut(|d| d.insert_temp(key, (height, Arc::clone(&built))));
+    Some(built)
+}
+
+fn color_theme_menu(
+    ctx: &egui::Context,
+    ui: &mut Ui,
+    wal: &Wal,
+    skin_ptr: usize,
+    active_theme: usize,
+) {
+    let theme_key = Id::unique(("wal-color-theme", skin_ptr));
+    for (idx, set) in wal.gamma_sets.iter().enumerate() {
+        let label = if idx == active_theme {
+            format!("✓ {}", set.name)
+        } else {
+            set.name.clone()
+        };
+        if ui.button(label).clicked() {
+            ctx.data_mut(|d| d.insert_temp(theme_key, idx));
+            ui.close();
+        }
+    }
+}
+
+fn spotify_playlists_menu(app: &mut App, ui: &mut Ui) {
+    let playlists: Vec<(String, String)> = app
+        .library
+        .playlists
+        .get()
+        .map(|list| {
+            list.iter()
+                .map(|p| (p.name.clone(), p.uri.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    egui::ScrollArea::vertical()
+        .max_height(260.0)
+        .show(ui, |ui| {
+            if playlists.is_empty() {
+                ui.add_enabled(false, egui::Button::new("No playlists loaded"));
+            }
+            for (name, uri) in playlists {
+                if ui.button(name).clicked() {
+                    app.actions.push(Action::PlayContext {
+                        uri,
+                        offset_uri: None,
+                        offset_index: None,
+                    });
+                    ui.close();
+                }
+            }
+        });
+}
+
 pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
     let ctx = ui.ctx().clone();
     let unit = unit(app, &ctx);
-    let eq_open = app.settings.eq_open;
-    let playlist_open = app.settings.playlist_open;
-    let deck_size = vec2(wal.width as f32, wal.height as f32) * unit;
-    let (eq_w, eq_h) = if eq_open {
-        match &wal.equalizer {
-            Some(eq) => (eq.width as f32 * unit, eq.height as f32 * unit),
-            None => (0.0, 0.0),
-        }
-    } else {
-        (0.0, 0.0)
+    let skin_ptr = Arc::as_ptr(wal) as usize;
+    let dt = ui.input(|i| i.unstable_dt).clamp(0.001, 0.05);
+    let active_theme = ctx
+        .data(|d| d.get_temp::<usize>(Id::unique(("wal-color-theme", skin_ptr))))
+        .unwrap_or(0)
+        .min(wal.gamma_sets.len().saturating_sub(1));
+
+    let shaded = app.settings.winamp_shaded && wal.shade.is_some();
+    let eq_open = !shaded && app.settings.eq_open;
+    let playlist_open = !shaded && app.settings.playlist_open;
+
+    let eq_eased = step_drawer_anim(
+        &ctx,
+        Id::unique(("wal-eq-anim", skin_ptr)),
+        eq_open && wal.equalizer.is_some(),
+        dt,
+    );
+    let pl_eased = step_drawer_anim(
+        &ctx,
+        Id::unique(("wal-pl-anim", skin_ptr)),
+        playlist_open,
+        dt,
+    );
+
+    let (deck_w_px, deck_h_px, deck_nodes): (u32, u32, &[WalNode]) =
+        if shaded && let Some(shade) = &wal.shade {
+            (shade.width, shade.height, &shade.nodes)
+        } else {
+            (wal.width, wal.height, &wal.nodes)
+        };
+    let deck_size = vec2(deck_w_px as f32, deck_h_px as f32) * unit;
+
+    let (eq_w, eq_full_h) = match &wal.equalizer {
+        Some(eq) if eq_eased > 0.001 => (eq.width as f32 * unit, eq.height as f32 * unit),
+        _ => (0.0, 0.0),
     };
-    let (pl_w, pl_h) = if playlist_open {
-        match &wal.playlist {
+    let eq_h = eq_full_h * eq_eased;
+
+    let desired_pl_h = app.settings.playlist_height.clamp(160, 560);
+    let dynamic_pl = if pl_eased > 0.001 {
+        playlist_for_height(&ctx, wal, skin_ptr, desired_pl_h)
+    } else {
+        None
+    };
+    let (pl_w, pl_full_h) = if pl_eased > 0.001 {
+        match &dynamic_pl {
             Some(pl) => (pl.width as f32 * unit, pl.height as f32 * unit),
-            None => (deck_size.x, 220.0 * unit),
+            None => (deck_size.x, desired_pl_h as f32 * unit),
         }
     } else {
         (0.0, 0.0)
     };
+    let pl_h = pl_full_h * pl_eased;
+
     let total_w = deck_size.x.max(eq_w).max(pl_w);
-    let total_size = vec2(total_w, deck_size.y + eq_h + pl_h);
+    let total_size = vec2(total_w, (deck_size.y + eq_h + pl_h).ceil());
     fit_view(&ctx, total_size);
 
-    let skin_ptr = Arc::as_ptr(wal) as usize;
     let now = app.now_playing();
     let playing = now.as_ref().is_some_and(|n| n.playing);
     let shuffle = now
@@ -148,8 +292,14 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                 .map(|n| n.volume_percent)
                 .unwrap_or_else(|| crate::app::volume_to_percent(app.local.volume))
         });
-    let volume = (f32::from(volume_percent) / 100.0).clamp(0.0, 1.0);
+    let volume = app
+        .volume_preview
+        .map(|f| f.clamp(0.0, 1.0))
+        .unwrap_or_else(|| (f32::from(volume_percent) / 100.0).clamp(0.0, 1.0));
     let time_s = ui.input(|i| i.time);
+    let time_remaining = ctx
+        .data(|d| d.get_temp::<bool>(Id::unique("wal-time-remaining")))
+        .unwrap_or(false);
 
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
@@ -158,16 +308,17 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
             let full_rect = Rect::from_min_size(origin, deck_size);
             let bg_response = ui.interact(
                 full_rect,
-                Id::unique(("wal-drag", skin_ptr)),
+                Id::unique(("wal-drag", skin_ptr, shaded)),
                 Sense::click_and_drag(),
             );
             let mut interacted = false;
 
-            for (index, node) in wal.nodes.iter().enumerate() {
+            for (index, node) in deck_nodes.iter().enumerate() {
                 match node {
                     WalNode::Layer { x, y, w, h, image } => {
                         if let Some(bmp) = wal.bitmaps.get(image) {
-                            let tex = texture_for(&ctx, skin_ptr, image, bmp);
+                            let tex =
+                                texture_for_themed(&ctx, wal, skin_ptr, active_theme, image, bmp);
                             let bw = w.unwrap_or(bmp.width) as f32;
                             let bh = h.unwrap_or(bmp.height) as f32;
                             let rect = Rect::from_min_size(
@@ -261,7 +412,8 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                             } else {
                                 continue;
                             };
-                            let tex = texture_for(&ctx, skin_ptr, image, bmp);
+                            let tex =
+                                texture_for_themed(&ctx, wal, skin_ptr, active_theme, image, bmp);
                             let uv = if horizontal {
                                 let u0 = (frame * fw) as f32 / bmp.width as f32;
                                 let u1 = ((frame + 1) * fw) as f32 / bmp.width as f32;
@@ -336,7 +488,14 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                         if let Some(img_id) = chosen
                             && let Some(bmp) = wal.bitmaps.get(img_id)
                         {
-                            let tex = texture_for(&ctx, skin_ptr, img_id, bmp);
+                            let tex = texture_for_themed(
+                                &ctx,
+                                wal,
+                                skin_ptr,
+                                active_theme,
+                                img_id,
+                                bmp,
+                            );
                             ui.painter().image(
                                 tex.id(),
                                 rect,
@@ -344,7 +503,15 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                                 Color32::WHITE,
                             );
                         }
-                        if resp.clicked() {
+                        let is_color_theme_btn = !wal.gamma_sets.is_empty()
+                            && (id.contains("color")
+                                || id.contains("theme")
+                                || tooltip.to_ascii_lowercase().contains("color"));
+                        if is_color_theme_btn {
+                            egui::Popup::menu(&resp).show(|ui| {
+                                color_theme_menu(&ctx, ui, wal, skin_ptr, active_theme);
+                            });
+                        } else if resp.clicked() {
                             dispatch_button(app, &ctx, action, param, id, playing);
                         }
                         if !tooltip.is_empty() {
@@ -474,7 +641,14 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                         if let Some(img_id) = chosen
                             && let Some(bmp) = wal.bitmaps.get(img_id)
                         {
-                            let tex = texture_for(&ctx, skin_ptr, img_id, bmp);
+                            let tex = texture_for_themed(
+                                &ctx,
+                                wal,
+                                skin_ptr,
+                                active_theme,
+                                img_id,
+                                bmp,
+                            );
                             let thumb_rect = if *vertical {
                                 let travel = (rect.height() - th * unit).max(0.0);
                                 let top = rect.top() + (1.0 - shown) * travel;
@@ -510,7 +684,13 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                         align,
                         ticker,
                     } => {
-                        let text = format_display(display, now.as_ref(), position_ms, duration_ms);
+                        let text = format_display(
+                            display,
+                            now.as_ref(),
+                            position_ms,
+                            duration_ms,
+                            time_remaining,
+                        );
                         if text.is_empty() {
                             continue;
                         }
@@ -518,6 +698,24 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                             origin + vec2(*x as f32, *y as f32) * unit,
                             vec2(*w as f32, *h as f32) * unit,
                         );
+                        if display == "time" {
+                            let time_resp = ui.interact(
+                                rect,
+                                Id::unique(("wal-time-toggle", skin_ptr, index)),
+                                Sense::click(),
+                            );
+                            if time_resp.hovered() || time_resp.clicked() {
+                                interacted = true;
+                            }
+                            if time_resp.clicked() {
+                                ctx.data_mut(|d| {
+                                    d.insert_temp(
+                                        Id::unique("wal-time-remaining"),
+                                        !time_remaining,
+                                    );
+                                });
+                            }
+                        }
                         let color = Color32::from_rgb(color[0], color[1], color[2]);
                         let (font, wal_font) = font_id_for(
                             &ctx,
@@ -567,80 +765,219 @@ pub fn show(app: &mut App, ui: &mut Ui, wal: &Arc<Wal>) {
                             origin + vec2(*x as f32, *y as f32) * unit,
                             vec2(*w as f32, *h as f32) * unit,
                         );
-                        let sounding = app.visualizer_sounding(now.as_ref());
-                        let samples = if sounding {
-                            app.winamp
-                                .tap
-                                .window(vis::FFT_SAMPLES, app.visualizer_lag())
-                        } else {
-                            Vec::new()
-                        };
-                        let bars = app.winamp.analyser.step(&samples, Instant::now());
-                        let band_c = Color32::from_rgb(band_color[0], band_color[1], band_color[2]);
-                        let peak_c = Color32::from_rgb(peak_color[0], peak_color[1], peak_color[2]);
-                        let count = bars.len().clamp(1, vis::BARS);
-                        let step = rect.width() / count as f32;
-                        let bar_w = (step - unit.max(1.0)).max(1.0);
-                        for (i, bar) in bars.iter().take(count).enumerate() {
-                            let h_px = ((bar.height as f32 / 15.0).clamp(0.0, 1.0) * rect.height())
-                                .round();
-                            if h_px > 0.5 {
-                                let r = Rect::from_min_max(
-                                    pos2(rect.left() + i as f32 * step, rect.bottom() - h_px),
-                                    pos2(rect.left() + i as f32 * step + bar_w, rect.bottom()),
-                                );
-                                ui.painter().rect_filled(r, 0.0, band_c);
-                            }
-                            if let Some(peak) = bar.peak {
-                                let p_px =
-                                    ((peak as f32 / 16.0).clamp(0.0, 1.0) * rect.height()).round();
-                                if p_px > 0.5 {
-                                    let py = (rect.bottom() - p_px).max(rect.top());
-                                    let cap = Rect::from_min_size(
-                                        pos2(rect.left() + i as f32 * step, py),
-                                        vec2(bar_w, unit.max(1.0)),
+                        let vis_resp = ui.interact(
+                            rect,
+                            Id::unique(("wal-vis-cycle", skin_ptr, index)),
+                            Sense::click(),
+                        );
+                        if vis_resp.hovered() || vis_resp.clicked() {
+                            interacted = true;
+                        }
+                        if vis_resp.clicked() {
+                            app.actions.push(Action::CycleVisualiser);
+                        }
+                        match app.settings.vis {
+                            crate::settings::VisMode::Off => {}
+                            crate::settings::VisMode::Scope => {
+                                let sounding = app.visualizer_sounding(now.as_ref());
+                                let samples = if sounding {
+                                    app.winamp.tap.window(256, app.visualizer_lag())
+                                } else {
+                                    Vec::new()
+                                };
+                                let band_c =
+                                    Color32::from_rgb(band_color[0], band_color[1], band_color[2]);
+                                let mid_y = rect.center().y;
+                                let amp = rect.height() * 0.45;
+                                let painter = ui.painter().with_clip_rect(rect);
+                                if samples.len() >= 2 {
+                                    let points: Vec<egui::Pos2> = samples
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, &s)| {
+                                            let px = rect.left()
+                                                + (i as f32 / (samples.len() - 1) as f32)
+                                                    * rect.width();
+                                            let py = (mid_y - s.clamp(-1.0, 1.0) * amp)
+                                                .clamp(rect.top(), rect.bottom());
+                                            pos2(px, py)
+                                        })
+                                        .collect();
+                                    painter.add(egui::Shape::line(
+                                        points,
+                                        egui::Stroke::new((1.2 * unit).max(1.0), band_c),
+                                    ));
+                                    theme::visualiser_frame(&ctx, app.visualiser_fps());
+                                } else {
+                                    painter.line_segment(
+                                        [pos2(rect.left(), mid_y), pos2(rect.right(), mid_y)],
+                                        egui::Stroke::new(1.0, band_c),
                                     );
-                                    ui.painter().rect_filled(cap, 0.0, peak_c);
                                 }
                             }
-                        }
-                        if sounding || !app.winamp.analyser.settled() {
-                            theme::visualiser_frame(&ctx, app.visualiser_fps());
+                            crate::settings::VisMode::Bars => {
+                                let sounding = app.visualizer_sounding(now.as_ref());
+                                let samples = if sounding {
+                                    app.winamp
+                                        .tap
+                                        .window(vis::FFT_SAMPLES, app.visualizer_lag())
+                                } else {
+                                    Vec::new()
+                                };
+                                let bars = app.winamp.analyser.step(&samples, Instant::now());
+                                let band_c =
+                                    Color32::from_rgb(band_color[0], band_color[1], band_color[2]);
+                                let peak_c =
+                                    Color32::from_rgb(peak_color[0], peak_color[1], peak_color[2]);
+                                let count = bars.len().clamp(1, vis::BARS);
+                                let step = rect.width() / count as f32;
+                                let bar_w = (step - unit.max(1.0)).max(1.0);
+                                for (i, bar) in bars.iter().take(count).enumerate() {
+                                    let h_px = ((bar.height as f32 / 15.0).clamp(0.0, 1.0)
+                                        * rect.height())
+                                    .round();
+                                    if h_px > 0.5 {
+                                        let r = Rect::from_min_max(
+                                            pos2(
+                                                rect.left() + i as f32 * step,
+                                                rect.bottom() - h_px,
+                                            ),
+                                            pos2(
+                                                rect.left() + i as f32 * step + bar_w,
+                                                rect.bottom(),
+                                            ),
+                                        );
+                                        ui.painter().rect_filled(r, 0.0, band_c);
+                                    }
+                                    if let Some(peak) = bar.peak {
+                                        let p_px = ((peak as f32 / 16.0).clamp(0.0, 1.0)
+                                            * rect.height())
+                                        .round();
+                                        if p_px > 0.5 {
+                                            let py = (rect.bottom() - p_px).max(rect.top());
+                                            let cap = Rect::from_min_size(
+                                                pos2(rect.left() + i as f32 * step, py),
+                                                vec2(bar_w, unit.max(1.0)),
+                                            );
+                                            ui.painter().rect_filled(cap, 0.0, peak_c);
+                                        }
+                                    }
+                                }
+                                if sounding || !app.winamp.analyser.settled() {
+                                    theme::visualiser_frame(&ctx, app.visualiser_fps());
+                                }
+                            }
                         }
                     }
                 }
             }
 
+            if !interacted && bg_response.double_clicked() && wal.shade.is_some() {
+                app.actions.push(Action::ToggleWinampShade);
+            }
             if !interacted && bg_response.drag_started_by(egui::PointerButton::Primary) {
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
             fastframe_ui::Menu::new().show_context(&bg_response, |menu| {
-                options_menu(app, menu.ui(), unit);
+                let mui = menu.ui();
+                if !wal.gamma_sets.is_empty() {
+                    mui.menu_button("Color theme", |ui| {
+                        color_theme_menu(&ctx, ui, wal, skin_ptr, active_theme);
+                    });
+                }
+                if wal.shade.is_some() {
+                    let shade_label = if shaded {
+                        "Normal mode"
+                    } else {
+                        "Window shade"
+                    };
+                    if mui.button(shade_label).clicked() {
+                        app.actions.push(Action::ToggleWinampShade);
+                        mui.close();
+                    }
+                }
+                if !wal.gamma_sets.is_empty() || wal.shade.is_some() {
+                    mui.separator();
+                }
+                options_menu(app, mui, unit);
             });
 
-            if eq_open && let Some(eq_panel) = &wal.equalizer {
+            if eq_eased > 0.001
+                && let Some(eq_panel) = &wal.equalizer
+            {
                 let eq_x = origin.x + ((total_w - eq_w) * 0.5).max(0.0);
-                let eq_origin = pos2(eq_x, origin.y + deck_size.y);
-                draw_skin_equalizer(app, ui, &ctx, wal, eq_panel, skin_ptr, eq_origin, unit);
+                let eq_clip = Rect::from_min_size(
+                    pos2(eq_x, origin.y + deck_size.y),
+                    vec2(eq_w, eq_h),
+                );
+                let eq_slide_y = origin.y + deck_size.y - (eq_full_h - eq_h);
+                let mut eq_ui = ui.new_child(egui::UiBuilder::new().max_rect(eq_clip));
+                eq_ui.set_clip_rect(eq_clip);
+                draw_skin_equalizer(
+                    app,
+                    &mut eq_ui,
+                    &ctx,
+                    wal,
+                    eq_panel,
+                    skin_ptr,
+                    active_theme,
+                    pos2(eq_x, eq_slide_y),
+                    unit,
+                );
             }
 
-            if playlist_open {
-                let pl_origin = pos2(origin.x, origin.y + deck_size.y + eq_h);
-                if let Some(pl) = &wal.playlist {
+            if pl_eased > 0.001 {
+                let pl_clip = Rect::from_min_size(
+                    pos2(origin.x, origin.y + deck_size.y + eq_h),
+                    vec2(pl_w, pl_h),
+                );
+                let pl_slide_y = origin.y + deck_size.y + eq_h - (pl_full_h - pl_h);
+                let mut pl_ui = ui.new_child(egui::UiBuilder::new().max_rect(pl_clip));
+                pl_ui.set_clip_rect(pl_clip);
+                if let Some(pl) = &dynamic_pl {
                     draw_skin_playlist(
                         app,
-                        ui,
+                        &mut pl_ui,
                         &ctx,
                         wal,
                         pl,
                         skin_ptr,
-                        pl_origin,
+                        active_theme,
+                        pos2(origin.x, pl_slide_y),
                         unit,
                         now.as_ref(),
                     );
                 } else {
-                    let pl_rect = Rect::from_min_size(pl_origin, vec2(deck_size.x, pl_h));
-                    draw_playlist_drawer(app, ui, pl_rect, unit, now.as_ref());
+                    let pl_rect = Rect::from_min_size(
+                        pos2(origin.x, pl_slide_y),
+                        vec2(deck_size.x, pl_full_h),
+                    );
+                    draw_playlist_drawer(app, &mut pl_ui, pl_rect, unit, now.as_ref());
+                }
+
+                // Bottom-edge drag grip to resize playlist height smoothly.
+                if pl_eased > 0.99 {
+                    let grip_h = (8.0 * unit).max(6.0);
+                    let grip_rect = Rect::from_min_max(
+                        pos2(pl_clip.left(), pl_clip.bottom() - grip_h),
+                        pl_clip.max,
+                    );
+                    let grip = ui.interact(
+                        grip_rect,
+                        Id::unique(("wal-pl-resize", skin_ptr)),
+                        Sense::drag(),
+                    );
+                    if grip.hovered() || grip.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                    }
+                    if grip.dragged() {
+                        let dy_px = grip.drag_delta().y / unit;
+                        let next_h =
+                            (desired_pl_h as f32 + dy_px).round().clamp(160.0, 560.0) as u32;
+                        if next_h != desired_pl_h {
+                            app.actions.push(Action::SetPlaylistHeight(next_h));
+                        }
+                    }
                 }
             }
         });
@@ -682,6 +1019,7 @@ fn draw_skin_equalizer(
     wal: &Wal,
     panel: &WalEqualizer,
     skin_ptr: usize,
+    active_theme: usize,
     origin: egui::Pos2,
     unit: f32,
 ) {
@@ -692,7 +1030,7 @@ fn draw_skin_equalizer(
         if let WalNode::Layer { x, y, w, h, image } = node
             && let Some(bmp) = wal.bitmaps.get(image)
         {
-            let tex = texture_for(ctx, skin_ptr, image, bmp);
+            let tex = texture_for_themed(ctx, wal, skin_ptr, active_theme, image, bmp);
             let bw = w.unwrap_or(bmp.width) as f32;
             let bh = h.unwrap_or(bmp.height) as f32;
             let rect = Rect::from_min_size(
@@ -760,7 +1098,7 @@ fn draw_skin_equalizer(
                         let fill_rect =
                             Rect::from_min_max(pos2(rect.left(), rect.bottom() - fill_h), rect.max);
                         let uv = Rect::from_min_max(pos2(0.0, 1.0 - frac), pos2(1.0, 1.0));
-                        let tex = texture_for(ctx, skin_ptr, image, bmp);
+                        let tex = texture_for_themed(ctx, wal, skin_ptr, active_theme, image, bmp);
                         let tint = if settings.on {
                             Color32::WHITE
                         } else {
@@ -857,7 +1195,7 @@ fn draw_skin_equalizer(
                 if let Some(img_id) = chosen
                     && let Some(bmp) = wal.bitmaps.get(img_id)
                 {
-                    let tex = texture_for(ctx, skin_ptr, img_id, bmp);
+                    let tex = texture_for_themed(ctx, wal, skin_ptr, active_theme, img_id, bmp);
                     let thumb_rect = if *vertical {
                         let travel = (rect.height() - th * unit).max(0.0);
                         let top = rect.top() + (1.0 - shown) * travel;
@@ -928,7 +1266,7 @@ fn draw_skin_equalizer(
                 if let Some(img_id) = chosen
                     && let Some(bmp) = wal.bitmaps.get(img_id)
                 {
-                    let tex = texture_for(ctx, skin_ptr, img_id, bmp);
+                    let tex = texture_for_themed(ctx, wal, skin_ptr, active_theme, img_id, bmp);
                     ui.painter().image(
                         tex.id(),
                         rect,
@@ -971,6 +1309,7 @@ fn draw_skin_playlist(
     wal: &Wal,
     pl: &WalPlaylist,
     skin_ptr: usize,
+    active_theme: usize,
     origin: egui::Pos2,
     unit: f32,
     now: Option<&NowPlaying>,
@@ -980,7 +1319,7 @@ fn draw_skin_playlist(
         if let WalNode::Layer { x, y, w, h, image } = node
             && let Some(bmp) = wal.bitmaps.get(image)
         {
-            let tex = texture_for(ctx, skin_ptr, image, bmp);
+            let tex = texture_for_themed(ctx, wal, skin_ptr, active_theme, image, bmp);
             let bw = w.unwrap_or(bmp.width) as f32;
             let bh = h.unwrap_or(bmp.height) as f32;
             let rect = Rect::from_min_size(
@@ -1019,6 +1358,16 @@ fn draw_skin_playlist(
         }
     }
 
+    let sort_key = Id::unique(("wal-pl-sort", skin_ptr));
+    let sort_mode = ctx.data(|d| d.get_temp::<u8>(sort_key)).unwrap_or(0);
+    if sort_mode == 1 && rows.len() > 1 {
+        let start = usize::from(rows[0].3.is_none());
+        rows[start..].sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    } else if sort_mode == 2 && rows.len() > 1 {
+        let start = usize::from(rows[0].3.is_none());
+        rows[start..].sort_by_key(|r| r.2);
+    }
+
     // 3. Draw the track list inside the skin's exact standardframe content rectangle
     //    using the skin's own `wasabi.list.*` / `pledit.*` colors.
     let (cx, cy, cw, ch) = pl.content;
@@ -1026,6 +1375,30 @@ fn draw_skin_playlist(
         origin + vec2(cx as f32, cy as f32) * unit,
         vec2(cw as f32, ch as f32) * unit,
     );
+    let list_bg_resp = ui.interact(
+        list_rect,
+        Id::unique(("wal-pl-ctx", skin_ptr)),
+        Sense::click(),
+    );
+    fastframe_ui::Menu::new().show_context(&list_bg_resp, |menu| {
+        let mui = menu.ui();
+        mui.menu_button("Playlists", |ui| {
+            spotify_playlists_menu(app, ui);
+        });
+        mui.menu_button("Sort", |ui| {
+            for (mode, label) in [(0u8, "Queue order"), (1, "Title (A-Z)"), (2, "Duration")] {
+                let text = if sort_mode == mode {
+                    format!("✓ {label}")
+                } else {
+                    label.to_string()
+                };
+                if ui.button(text).clicked() {
+                    ctx.data_mut(|d| d.insert_temp(sort_key, mode));
+                    ui.close();
+                }
+            }
+        });
+    });
     let bg = Color32::from_rgb(pl.colors.bg[0], pl.colors.bg[1], pl.colors.bg[2]);
     let text_c = Color32::from_rgb(pl.colors.text[0], pl.colors.text[1], pl.colors.text[2]);
     let current_c = Color32::from_rgb(
@@ -1107,7 +1480,7 @@ fn draw_skin_playlist(
                     row_font.clone(),
                     color,
                 );
-                if (resp.double_clicked() || resp.clicked())
+                if resp.double_clicked()
                     && let Some(q_idx) = queued_idx
                 {
                     app.actions.push(Action::PlayFromRow {
@@ -1171,7 +1544,7 @@ fn draw_skin_playlist(
                 if let Some(img_id) = chosen
                     && let Some(bmp) = wal.bitmaps.get(img_id)
                 {
-                    let tex = texture_for(ctx, skin_ptr, img_id, bmp);
+                    let tex = texture_for_themed(ctx, wal, skin_ptr, active_theme, img_id, bmp);
                     ui.painter().image(
                         tex.id(),
                         rect,
@@ -1179,7 +1552,18 @@ fn draw_skin_playlist(
                         Color32::WHITE,
                     );
                 }
-                if resp.clicked() && (action == "CLOSE" || id.contains("close")) {
+                let is_pl_list = action == "PE_LIST" || id.contains("list");
+                let is_pl_sort = action == "PE_MISC" || id.contains("sort") || id.contains("misc");
+                if is_pl_list {
+                    egui::Popup::menu(&resp).show(|ui| {
+                        spotify_playlists_menu(app, ui);
+                    });
+                } else if is_pl_sort {
+                    if resp.clicked() {
+                        let next_mode = (sort_mode + 1) % 3;
+                        ctx.data_mut(|d| d.insert_temp(sort_key, next_mode));
+                    }
+                } else if resp.clicked() && (action == "CLOSE" || id.contains("close")) {
                     app.actions.push(Action::ToggleWinampPlaylist);
                 }
                 if !tooltip.is_empty() {
@@ -1377,7 +1761,7 @@ fn draw_playlist_drawer(
                     row_font.clone(),
                     text_color,
                 );
-                if (resp.double_clicked() || resp.clicked())
+                if resp.double_clicked()
                     && let Some(q_idx) = queued_idx
                 {
                     app.actions.push(Action::PlayFromRow {
@@ -1452,6 +1836,9 @@ fn dispatch_button(
         "EQ_AUTO" => app.actions.push(Action::ApplyEqPreset(0)),
         "EJECT" | "CLOSE" => app.actions.push(Action::ToggleWinampWindow),
         "MINIMIZE" => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
+        "SWITCH" if param_lower.contains("shade") || param_lower == "normal" => {
+            app.actions.push(Action::ToggleWinampShade);
+        }
         "TOGGLE" if param_lower.contains("pl") => app.actions.push(Action::ToggleWinampPlaylist),
         "TOGGLE" if param_lower.contains("eq") || param_lower.contains("egal") => {
             app.actions.push(Action::ToggleWinampEq);
@@ -1461,6 +1848,8 @@ fn dispatch_button(
                 app.actions.push(Action::ToggleWinampPlaylist);
             } else if id == "eq" {
                 app.actions.push(Action::ToggleWinampEq);
+            } else if id.contains("shade") {
+                app.actions.push(Action::ToggleWinampShade);
             } else if id == "play" {
                 if !playing {
                     app.actions.push(Action::TogglePlay);
@@ -1494,6 +1883,7 @@ fn format_display(
     now: Option<&NowPlaying>,
     position_ms: u32,
     duration_ms: u32,
+    time_remaining: bool,
 ) -> String {
     match display {
         "songname" => match now {
@@ -1502,8 +1892,13 @@ fn format_display(
             None => "Spotifast".into(),
         },
         "time" => {
-            let secs = position_ms / 1000;
-            format!("{:02}:{:02}", secs / 60, secs % 60)
+            if time_remaining && duration_ms > 0 {
+                let rem_secs = duration_ms.saturating_sub(position_ms) / 1000;
+                format!("-{:02}:{:02}", rem_secs / 60, rem_secs % 60)
+            } else {
+                let secs = position_ms / 1000;
+                format!("{:02}:{:02}", secs / 60, secs % 60)
+            }
         }
         "songlength" => {
             let secs = duration_ms / 1000;
